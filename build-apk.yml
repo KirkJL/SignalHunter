@@ -1,4 +1,4 @@
-name: Build SignalHunt V3 APK
+name: Build SignalHunt V4 APK
 on:
   workflow_dispatch:
   push:
@@ -13,14 +13,15 @@ jobs:
       - name: Normalize existing flat repository or select structured source
         shell: bash
         run: |
-          if test -f android/app/src/main/java/com/signalhunt/locator/PacketReader.java; then
+          if test -f android/app/src/main/java/com/signalhunt/locator/Assessment.java; then
             echo "PROJECT=android" >> "$GITHUB_ENV"
           else
             echo "PROJECT=." >> "$GITHUB_ENV"
-            if test -f MainActivity.java && test -f PacketReader.java; then
+            if test -f MainActivity.java && test -f Assessment.java; then
               mkdir -p app/src/main/java/com/signalhunt/locator app/src/main/res/drawable-nodpi tests
               cp AndroidManifest.xml app/src/main/AndroidManifest.xml
-              cp MainActivity.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java PacketReader.java GattExplorer.java app/src/main/java/com/signalhunt/locator/
+              cp MainActivity.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java PacketReader.java GattExplorer.java Assessment.java app/src/main/java/com/signalhunt/locator/
+              test -f signalhunt_icon.png || { echo "::error::Upload signalhunt_icon.png to repository root"; exit 1; }
               cp signalhunt_icon.png app/src/main/res/drawable-nodpi/
               cp SignalMathTest.java LabToolsTest.java PacketReaderTest.java tests/
               cat > build.gradle <<'GRADLE'
@@ -32,11 +33,11 @@ jobs:
               namespace 'com.signalhunt.locator'
               compileSdk 35
               defaultConfig {
-                  applicationId 'com.signalhunt.locator.v3'
+                  applicationId 'com.signalhunt.locator.v4'
                   minSdk 23
                   targetSdk 34
-                  versionCode 3
-                  versionName '3.0'
+                  versionCode 4
+                  versionName '4.0'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -51,9 +52,13 @@ jobs:
           include ':app'
           GRADLE
             fi
-            test -f app/src/main/java/com/signalhunt/locator/PacketReader.java
+            test -f app/src/main/java/com/signalhunt/locator/Assessment.java
             test -f app/src/main/res/drawable-nodpi/signalhunt_icon.png
           fi
+      - name: Validate layout
+        run: |
+          test -f "$PROJECT/app/src/main/java/com/signalhunt/locator/Assessment.java"
+          test -f "$PROJECT/app/src/main/res/drawable-nodpi/signalhunt_icon.png"
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
@@ -81,6 +86,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SignalHunt-V3-APK
+          name: SignalHunt-V4-APK
           path: ${{ env.PROJECT }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
