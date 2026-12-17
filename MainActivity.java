@@ -25,7 +25,7 @@ import android.widget.*;
 import java.util.*;
 
 public class MainActivity extends Activity {
-    private static final int BG=0xff081011, PANEL=0xff122020, TEXT=0xffe3f0eb, MUTED=0xff9fbab0, GREEN=0xff5ce6a7, AMBER=0xfff8c879;
+    private static final int BG=0xff050b08, PANEL=0xff101d15, TEXT=0xffd4f5df, MUTED=0xff87aa95, GREEN=0xff49ff91, AMBER=0xfff8c879;
     private static final int PERMISSIONS=11, ENABLE_BT=12;
     private final Handler main=new Handler(Looper.getMainLooper());
     private final Map<String,Device> devices=new LinkedHashMap<>();
@@ -34,7 +34,14 @@ public class MainActivity extends Activity {
     private final Set<String> watch=new HashSet<>(), watchPresent=new HashSet<>(), known=new HashSet<>();
     private final List<String> marks=new ArrayList<>();
     private final Map<String,String> labels=new HashMap<>();
-    private LinearLayout btPane,hunterPane,networkPane,lanRows,labPane;
+    private LinearLayout btPane,hunterPane,networkPane,lanRows,labPane,packetPane;
+    private final List<PacketReader.Packet> packets=new ArrayList<>();
+    private final ArrayList<String> packetLines=new ArrayList<>();
+    private final Map<String,String> aliases=new HashMap<>();
+    private ArrayAdapter<String> packetAdapter;private TextView packetSummary;
+    private String packetFilter="";private boolean redact=true,importing=false;
+    private GattExplorer explorer;
+    private static final int IMPORT_CAPTURE=31,WIFI_PERMISSION=32;
     private EditText labInput; private TextView labOutput;
     private TextView hunterEmpty, hunterStats, markerText, lanStatus, lanSummary;
     private Button[] tabButtons;
@@ -66,6 +73,7 @@ public class MainActivity extends Activity {
 
     private static class Device {
         final String address;
+        String adDecoded="", solicitation="";
         String name="", nickname="", company="", advertising="Not advertised", deviceType="Unknown", manufacturer="", service="", raw="";
         boolean paired, ble, classic, lastBle, isNew;
         Integer battery; String batterySource="Not read";
@@ -98,7 +106,7 @@ public class MainActivity extends Activity {
         known.addAll(getPreferences(MODE_PRIVATE).getStringSet("known",Collections.emptySet()));
         ref=getPreferences(MODE_PRIVATE).getFloat("ref",-59);exponent=getPreferences(MODE_PRIVATE).getFloat("exponent",2.5f);
         try{JSONArray a=new JSONArray(getPreferences(MODE_PRIVATE).getString("history","[]"));for(int i=0;i<a.length();i++)capturedHistory.add(a.getString(i));}catch(JSONException ignored){}
-        reader=new BleReader(main);
+        reader=new BleReader(main);explorer=new GattExplorer(main);
         lan=new LanDiscovery(this,main,()->{if(lanRows!=null)renderNetwork();});
         buildUi();
         IntentFilter f=new IntentFilter();f.addAction(BluetoothDevice.ACTION_FOUND);f.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
@@ -110,7 +118,7 @@ public class MainActivity extends Activity {
     }
     private int dp(float n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
     private GradientDrawable bg(int color,int radius){GradientDrawable g=new GradientDrawable();g.setColor(color);g.setCornerRadius(dp(radius));return g;}
-    private TextView text(String value,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(Typeface.DEFAULT,Typeface.BOLD);return t;}
+    private TextView text(String value,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);t.setTypeface(Typeface.MONOSPACE,bold?Typeface.BOLD:Typeface.NORMAL);return t;}
     private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
     private LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.HORIZONTAL);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
     private Button button(String label,boolean primary){Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextColor(primary?BG:TEXT);b.setTextSize(13);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(dp(5),dp(6),dp(5),dp(6));b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(primary?GREEN:PANEL));return b;}
@@ -119,15 +127,16 @@ public class MainActivity extends Activity {
     private void buildUi(){
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout root=column();root.setBackgroundColor(BG);root.setPadding(dp(16),dp(10),dp(16),dp(8));setContentView(root);
-        LinearLayout header=row();LinearLayout title=column();title.addView(text("SignalHunt",27,GREEN,true));title.addView(text("WIRELESS DIAGNOSTICS  /  V2",12,MUTED,true));weight(header,title);
+        LinearLayout header=row();LinearLayout title=column();title.addView(text("SignalHunt",27,GREEN,true));title.addView(text("WIRELESS DIAGNOSTICS  /  V3",12,MUTED,true));weight(header,title);
         countdown=text("",17,AMBER,true);countdown.setTypeface(Typeface.MONOSPACE);header.addView(countdown);countdown.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Restart 17-hour search timer?").setPositiveButton("Reset",(d,w)->{deadline=System.currentTimeMillis()+17*3600000L;getPreferences(MODE_PRIVATE).edit().putLong("deadline",deadline).apply();}).setNegativeButton("Cancel",null).show());root.addView(header);
         gap(root,8);
-        LinearLayout nav=row();tabButtons=new Button[]{button("Bluetooth",true),button("Network",false),button("Hunter",false),button("Lab",false)};
+        LinearLayout nav=row();tabButtons=new Button[]{button("BLE",true),button("Network",false),button("Hunter",false),button("Lab",false),button("Packets",false)};
         for(int i=0;i<tabButtons.length;i++){final int t=i;weight(nav,tabButtons[i]);tabButtons[i].setOnClickListener(v->switchTab(t));}root.addView(nav);gap(root,8);
         btPane=column();root.addView(btPane,new LinearLayout.LayoutParams(-1,0,1));
         networkPane=column();root.addView(networkPane,new LinearLayout.LayoutParams(-1,0,1));
         hunterPane=column();root.addView(hunterPane,new LinearLayout.LayoutParams(-1,0,1));
         labPane=column();root.addView(labPane,new LinearLayout.LayoutParams(-1,0,1));
+        packetPane=column();root.addView(packetPane,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout actions=row();scanBtn=button("Start scan",true);stopBtn=button("Stop",false);weight(actions,scanBtn);weight(actions,stopBtn);btPane.addView(actions);
         scanBtn.setOnClickListener(v->begin());stopBtn.setOnClickListener(v->stop());
         status=text("Ready · scan for BLE advertisements and Classic discoverable devices.",13,MUTED,false);btPane.addView(status);gap(btPane,8);
@@ -156,9 +165,10 @@ public class MainActivity extends Activity {
         list.setOnItemLongClickListener((p,v,pos,id)->{if(pos<visible.size())showDetails(visible.get(pos));return true;});
         TextView footer=text("Distances are estimates · tap to lock · hold for details",12,MUTED,false);btPane.addView(footer);
         LinearLayout toolsBar=row();Button export=button("Export",false),history=button("History",false),watchBtn=button("Watchlist",false);
-        weight(toolsBar,export);weight(toolsBar,history);weight(toolsBar,watchBtn);root.addView(toolsBar);
+        weight(toolsBar,export);weight(toolsBar,history);weight(toolsBar,watchBtn);Button privacy=button("Redact ON",false);weight(toolsBar,privacy);root.addView(toolsBar);
+        privacy.setOnClickListener(v->{redact=!redact;privacy.setText(redact?"Redact ON":"Redact OFF");Toast.makeText(this,redact?"Report and packet identifiers masked; Bluetooth names remain visible for locating":"Reports may contain device identifiers",Toast.LENGTH_LONG).show();renderPackets();renderNetwork();});
         export.setOnClickListener(v->exportDialog());history.setOnClickListener(v->historyDialog());watchBtn.setOnClickListener(v->watchDialog());
-        buildNetwork();buildLab();switchTab(0);
+        buildNetwork();buildLab();buildPacketPane();switchTab(0);
     }
     private String[] needed(){return Build.VERSION.SDK_INT>=31?new String[]{Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT,Manifest.permission.ACCESS_COARSE_LOCATION,Manifest.permission.ACCESS_FINE_LOCATION}:new String[]{Manifest.permission.ACCESS_FINE_LOCATION};}
     private boolean permitted(){for(String p:needed())if(checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED)return false;return true;}
@@ -174,10 +184,10 @@ public class MainActivity extends Activity {
             startScanning();
         }catch(SecurityException e){setIdle("Bluetooth permission denied. Allow Nearby devices and precise Location.");}
     }
-    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){super.onRequestPermissionsResult(request,permissions,grants);if(request==PERMISSIONS){if(permitted())begin();else setIdle("Allow Nearby devices and precise Location in Settings > Apps > SignalHunt > Permissions, then scan.");}}
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==ENABLE_BT){if(result==RESULT_OK)begin();else setIdle("Bluetooth was not enabled.");}else if(request==EXPORT_REQUEST)writeExport(result,data);}
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){super.onRequestPermissionsResult(request,permissions,grants);if(request==WIFI_PERMISSION){if(checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED)showWifi();return;}if(request==PERMISSIONS){if(permitted())begin();else setIdle("Allow Nearby devices and precise Location in Settings > Apps > SignalHunt > Permissions, then scan.");}}
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==ENABLE_BT){if(result==RESULT_OK)begin();else setIdle("Bluetooth was not enabled.");}else if(request==EXPORT_REQUEST)writeExport(result,data);else if(request==IMPORT_CAPTURE&&result==RESULT_OK)importCapture(data);}
     private void startScanning(){
-        if(running)return;if(reader!=null)reader.cancel();running=true;generation++;int session=generation;
+        if(running)return;if(reader!=null)reader.cancel();if(explorer!=null)explorer.cancel();running=true;generation++;int session=generation;
         bleState="Starting";classicState="Starting";addPaired();
         try{
             scanner=bluetooth.getBluetoothLeScanner();
@@ -236,7 +246,7 @@ public class MainActivity extends Activity {
             // Do not guess battery level from arbitrary service data; standard GATT read is explicit.
             d.service=rec.getServiceUuids()==null?"":rec.getServiceUuids().toString();
             if(rec.getServiceData()!=null&&!rec.getServiceData().isEmpty()){StringBuilder data=new StringBuilder(d.service);for(Map.Entry<ParcelUuid,byte[]> e:rec.getServiceData().entrySet())data.append("\n").append(e.getKey()).append(" · ").append(hex(e.getValue()));d.service=data.toString();}
-            if(rec.getBytes()!=null)d.raw=hex(rec.getBytes());
+            if(rec.getBytes()!=null){d.raw=hex(rec.getBytes());d.adDecoded=decodeAD(rec.getBytes());}if(Build.VERSION.SDK_INT>=29&&rec.getServiceSolicitationUuids()!=null)d.solicitation=rec.getServiceSolicitationUuids().toString();
         }
         d.sample(r.getRssi(),true,SystemClock.elapsedRealtime());remember(d);
     }
@@ -294,22 +304,23 @@ public class MainActivity extends Activity {
     }
     private void showDetails(Device d){
         String info="Advertised name: "+(d.name.isEmpty()?"Unknown":d.name)+"\nAddress: "+d.address+"\nProtocol: "+d.protocol()+"\nType: "+d.deviceType+"\nPaired: "+d.paired+"\nManufacturer: "+(d.company.isEmpty()?"Unknown":d.company)+"\nLast seen: "+age(d.lastDetected)+"\nFirst seen: "+age(d.firstSeen)+"\n"+stats(d)+"\nDistance: "+distance(d)+"\nTX power: "+(d.tx==Integer.MIN_VALUE?"—":d.tx+" dBm")+"\nAdvertising: "+d.advertising+"\nObserved packet gap: "+(Double.isNaN(d.intervalMs)?"—":String.format(Locale.UK,"%.0f ms",d.intervalMs))+"\nBattery: "+(d.battery==null?"Unknown":d.battery+"% ("+d.batterySource+")")+"\n\nManufacturer data:\n"+(d.manufacturer.isEmpty()?"Not advertised":d.manufacturer)+"\n\nService UUIDs / data:\n"+(d.service.isEmpty()?"Not advertised":d.service)+"\n\nRaw advertising packet:\n"+(d.raw.isEmpty()?"Not available":d.raw)+"\n\nAddresses may rotate. Observed packet gap is not the transmitter's guaranteed interval.";
+        info+="\n\nSolicitation UUIDs:\n"+d.solicitation+"\n\nDecoded AD structures:\n"+d.adDecoded;
         LinearLayout box=column();box.setPadding(dp(18),dp(8),dp(18),dp(8));
         ScrollView scroll=new ScrollView(this);TextView display=text(info,14,TEXT,false);display.setTextIsSelectable(true);scroll.addView(display);box.addView(scroll,new LinearLayout.LayoutParams(-1,dp(280)));
         LinearLayout actions=row();Button lock=button("Track",true),rename=button("Label",false),ignore=button(ignored.contains(d.address)?"Restore":"Ignore",false);weight(actions,lock);weight(actions,rename);weight(actions,ignore);box.addView(actions);
         LinearLayout more=row();Button w=button(watch.contains(d.address)?"Unwatch":"Watch",false),battery=button("Read battery",false);weight(more,w);weight(more,battery);box.addView(more);
-        battery.setEnabled(d.ble&&d.paired);
+        battery.setEnabled(d.ble&&d.paired&&!redact);Button gatt=button("GATT explorer",false);box.addView(gatt);gatt.setEnabled(d.ble&&d.paired&&!redact);
         AlertDialog dlg=new AlertDialog.Builder(this).setTitle(d.label()).setView(box).setNegativeButton("Close",null).create();
         lock.setOnClickListener(v->{dlg.dismiss();target=d.address;switchTab(2);update();});
         rename.setOnClickListener(v->{dlg.dismiss();rename(d);});
         ignore.setOnClickListener(v->{toggleIgnore(d);if(d.address.equals(target)&&ignored.contains(d.address)&&!showIgnored){target=null;audio=false;}dlg.dismiss();update();});
         w.setOnClickListener(v->{if(!watch.add(d.address))watch.remove(d.address);persistSet("watch",watch);dlg.dismiss();update();});
-        battery.setOnClickListener(v->{dlg.dismiss();readBattery(d);});dlg.show();
+        battery.setOnClickListener(v->{dlg.dismiss();readBattery(d);});gatt.setOnClickListener(v->{dlg.dismiss();inspectGatt(d);});dlg.show();
     }
     private void switchTab(int i){
-        if(activeTab==3&&i!=3&&labInput!=null){labInput.setText("");labOutput.setText("");}activeTab=i;labPane.setVisibility(i==3?View.VISIBLE:View.GONE);btPane.setVisibility(i==0?View.VISIBLE:View.GONE);networkPane.setVisibility(i==1?View.VISIBLE:View.GONE);hunterPane.setVisibility(i==2?View.VISIBLE:View.GONE);
+        if(activeTab==3&&i!=3&&labInput!=null){labInput.setText("");labOutput.setText("");}activeTab=i;packetPane.setVisibility(i==4?View.VISIBLE:View.GONE);labPane.setVisibility(i==3?View.VISIBLE:View.GONE);btPane.setVisibility(i==0?View.VISIBLE:View.GONE);networkPane.setVisibility(i==1?View.VISIBLE:View.GONE);hunterPane.setVisibility(i==2?View.VISIBLE:View.GONE);
         for(int j=0;j<tabButtons.length;j++){tabButtons[j].setBackgroundTintList(android.content.res.ColorStateList.valueOf(j==i?GREEN:PANEL));tabButtons[j].setTextColor(j==i?BG:TEXT);}
-        if(i==1)renderNetwork();if(i==2)updateTarget();
+        if(i==1)renderNetwork();if(i==2)updateTarget();if(i==4)renderPackets();
     }
     private void buildLab(){
         ScrollView scroll=new ScrollView(this);LinearLayout box=column();scroll.addView(box);labPane.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -320,6 +331,9 @@ public class MainActivity extends Activity {
         Button clear=button("Clear lab input",false);box.addView(clear);clear.setOnClickListener(v->{labInput.setText("");labOutput.setText("");});
         hash.setOnClickListener(v->{String input=labInput.getText().toString();if(input.length()>100000){labOutput.setText("Sample too large");return;}labOutput.setText("SHA-256\n"+LabTools.digest("SHA-256",input)+"\n\nSHA-512\n"+LabTools.digest("SHA-512",input)+"\n\nHashes illustrate integrity; do not use unsalted general hashes for password storage.");});
         check.setOnClickListener(v->{labOutput.setText(LabTools.assess(labInput.getText().toString()));});
+        LinearLayout netTools=row();Button subnet=button("IPv4 subnet",false),dns=button("DNS lookup",false);weight(netTools,subnet);weight(netTools,dns);box.addView(netTools);
+        subnet.setOnClickListener(v->{try{labOutput.setText(subnetCalc(labInput.getText().toString()));}catch(RuntimeException e){labOutput.setText("Use IPv4 CIDR, e.g. 192.168.1.10/24");}});
+        dns.setOnClickListener(v->{String host=labInput.getText().toString().trim();if(host.isEmpty()||host.length()>253)return;new AlertDialog.Builder(this).setTitle("DNS lookup").setMessage("Send this hostname to your configured DNS resolver?").setPositiveButton("Resolve",(d,w)->new Thread(()->{try{java.net.InetAddress[] answers=java.net.InetAddress.getAllByName(host);main.post(()->{if(activeTab!=3)return;StringBuilder b=new StringBuilder();for(java.net.InetAddress a:answers)b.append(mask(a.getHostAddress())).append("\n");labOutput.setText(b.toString());});}catch(Exception e){main.post(()->{if(activeTab==3)labOutput.setText("DNS lookup failed");});}}).start()).setNegativeButton("Cancel",null).show();});
         gap(box,16);box.addView(text("Assessment notes",17,TEXT,true));box.addView(text("This is a simple length/pattern heuristic, not a measured cracking time or guarantee. Use a deliberately invented test password, not a real credential. Lab input clears on tab change and app backgrounding.",14,MUTED,false));
     }
     private void buildNetwork(){
@@ -327,19 +341,19 @@ public class MainActivity extends Activity {
         lanSummary=text("",14,MUTED,false);networkPane.addView(lanSummary);gap(networkPane,10);
         LinearLayout actions=row();networkScan=button("Discover services",true);networkStop=button("Stop",false);weight(actions,networkScan);weight(actions,networkStop);networkPane.addView(actions);
         networkScan.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Discover local Wi-Fi services?").setMessage("Only use on a network you own or have permission to assess. This queries DNS-SD advertisements; it does not scan ports, inspect traffic or connect to services.").setPositiveButton("Authorized · discover",(d,w)->lan.start()).setNegativeButton("Cancel",null).show());
-        networkStop.setOnClickListener(v->lan.stop());
+        networkStop.setOnClickListener(v->lan.stop());Button wifi=button("Wi-Fi survey",false);networkPane.addView(wifi);wifi.setOnClickListener(v->showWifi());
         lanStatus=text("",14,AMBER,true);networkPane.addView(lanStatus);gap(networkPane,8);
         ScrollView scroll=new ScrollView(this);lanRows=column();scroll.addView(lanRows);networkPane.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         networkPane.addView(text("Only advertised services are shown; quiet hosts may not appear. IP addresses cannot be matched reliably to Bluetooth devices.",13,MUTED,false));renderNetwork();
     }
     private void renderNetwork(){
-        if(lanRows==null)return;lanSummary.setText(lan.summary());lanStatus.setText(lan.status());networkScan.setEnabled(!lan.running());networkStop.setEnabled(lan.running());lanRows.removeAllViews();
+        if(lanRows==null)return;lanSummary.setText(redact?"Local IP/gateway/DNS hidden by redaction.":lan.summary());lanStatus.setText(lan.status());networkScan.setEnabled(!lan.running());networkStop.setEnabled(lan.running());lanRows.removeAllViews();
         List<LanDiscovery.Entry> entries=lan.entries();if(entries.isEmpty()){lanRows.addView(text("No advertised services yet. Start discovery on an authorized Wi-Fi network.",16,MUTED,false));return;}
         Collections.sort(entries,(a,b)->a.address.compareTo(b.address));
         for(LanDiscovery.Entry e:entries){
             LinearLayout card=column();card.setBackground(bg(PANEL,12));card.setPadding(dp(13),dp(12),dp(13),dp(12));
-            card.addView(text(sanitize(e.name),17,TEXT,true));card.addView(text(e.address,17,GREEN,true));card.addView(text(sanitize(e.type)+" · advertised port "+e.port+(e.available?"":" · lost during discovery"),13,MUTED,false));
-            card.setOnClickListener(v->new AlertDialog.Builder(this).setTitle(sanitize(e.name)).setMessage("IP: "+e.address+"\nAdvertised service: "+e.type+"\nAdvertised port: "+e.port+"\nResolved: "+new java.util.Date(e.seen)+"\n\nThis is advertised DNS-SD data, not proof that a service is open or a device is reachable.").setPositiveButton("Close",null).show());
+            card.addView(text(mask(sanitize(e.name)),17,TEXT,true));card.addView(text(mask(e.address),17,GREEN,true));card.addView(text(sanitize(e.type)+" · advertised port "+e.port+(e.available?"":" · lost during discovery"),13,MUTED,false));
+            card.setOnClickListener(v->new AlertDialog.Builder(this).setTitle(mask(sanitize(e.name))).setMessage("IP: "+mask(e.address)+"\nAdvertised service: "+e.type+"\nAdvertised port: "+e.port+"\nResolved: "+new java.util.Date(e.seen)+"\n\nThis is advertised DNS-SD data, not proof that a service is open or a device is reachable.").setPositiveButton("Close",null).show());
             lanRows.addView(card);gap(lanRows,7);
         }
     }
@@ -392,10 +406,10 @@ public class MainActivity extends Activity {
     private JSONObject snapshot(){
         JSONObject root=new JSONObject();JSONArray bt=new JSONArray(),network=new JSONArray(),spots=new JSONArray();
         try{
-            root.put("capturedAt",new java.util.Date().toString());root.put("referenceDbm",ref);root.put("pathLoss",exponent);
-            for(Device d:devices.values()){JSONObject o=new JSONObject();o.put("label",d.label());o.put("advertisedName",d.name);o.put("address",d.address);o.put("protocol",d.protocol());o.put("paired",d.paired);o.put("type",d.deviceType);o.put("company",d.company);o.put("advertising",d.advertising);o.put("txPower",d.tx==Integer.MIN_VALUE?JSONObject.NULL:d.tx);o.put("batteryPercent",d.battery==null?JSONObject.NULL:d.battery);o.put("samples",d.samples);o.put("lastSeen",age(d.lastDetected));o.put("fresh",d.fresh(SystemClock.elapsedRealtime()));o.put("rawRssi",d.samples==0?JSONObject.NULL:d.rssi);o.put("smoothedRssi",d.samples==0?JSONObject.NULL:d.smooth);o.put("minimumRssi",d.samples==0?JSONObject.NULL:d.min);o.put("peakRssi",d.samples==0?JSONObject.NULL:d.peak);o.put("meanRssi",d.samples==0?JSONObject.NULL:d.sum/d.samples);o.put("packetGapMs",Double.isNaN(d.intervalMs)?JSONObject.NULL:d.intervalMs);o.put("estimate",distance(d));o.put("manufacturerData",d.manufacturer);o.put("serviceData",d.service);o.put("rawPacket",d.raw);o.put("watched",watch.contains(d.address));o.put("ignored",ignored.contains(d.address));bt.put(o);}
-            for(LanDiscovery.Entry e:lan.entries()){JSONObject o=new JSONObject();o.put("name",e.name);o.put("ip",e.address);o.put("service",e.type);o.put("advertisedPort",e.port);o.put("resolvedAt",new java.util.Date(e.seen).toString());network.put(o);}
-            for(String m:marks)spots.put(m);root.put("bluetooth",bt);root.put("network",network);root.put("searchSpots",spots);
+            root.put("schema","signalhunt-v3");root.put("redacted",redact);root.put("capturedAt",new java.util.Date().toString());root.put("referenceDbm",ref);root.put("pathLoss",exponent);
+            for(Device d:devices.values()){JSONObject o=new JSONObject();o.put("label",mask(d.label()));o.put("advertisedName",mask(d.name));o.put("address",mask(d.address));o.put("protocol",d.protocol());o.put("paired",d.paired);o.put("type",d.deviceType);o.put("company",d.company);o.put("advertising",d.advertising);o.put("txPower",d.tx==Integer.MIN_VALUE?JSONObject.NULL:d.tx);o.put("batteryPercent",d.battery==null?JSONObject.NULL:d.battery);o.put("samples",d.samples);o.put("lastSeen",age(d.lastDetected));o.put("fresh",d.fresh(SystemClock.elapsedRealtime()));o.put("rawRssi",d.samples==0?JSONObject.NULL:d.rssi);o.put("smoothedRssi",d.samples==0?JSONObject.NULL:d.smooth);o.put("minimumRssi",d.samples==0?JSONObject.NULL:d.min);o.put("peakRssi",d.samples==0?JSONObject.NULL:d.peak);o.put("meanRssi",d.samples==0?JSONObject.NULL:d.sum/d.samples);o.put("packetGapMs",Double.isNaN(d.intervalMs)?JSONObject.NULL:d.intervalMs);o.put("estimate",distance(d));if(!redact){o.put("manufacturerData",d.manufacturer);o.put("serviceData",d.service);o.put("rawPacket",d.raw);o.put("adDecoded",d.adDecoded);o.put("solicitation",d.solicitation);}o.put("watched",watch.contains(d.address));o.put("ignored",ignored.contains(d.address));bt.put(o);}
+            for(LanDiscovery.Entry e:lan.entries()){JSONObject o=new JSONObject();o.put("name",mask(e.name));o.put("ip",mask(e.address));o.put("service",e.type);o.put("advertisedPort",e.port);o.put("resolvedAt",new java.util.Date(e.seen).toString());network.put(o);}
+            if(!redact)for(String m:marks)spots.put(m);root.put("bluetooth",bt);root.put("network",network);root.put("searchSpots",spots);root.put("packets",packetJson());
         }catch(JSONException ignored){}return root;
     }
     private static String csv(String v){
@@ -423,7 +437,7 @@ public class MainActivity extends Activity {
     private void historyDialog(){
         if(capturedHistory.isEmpty()){new AlertDialog.Builder(this).setTitle("Session history").setMessage("Use Export → Save snapshot to history. Up to ten reports are kept locally.").setPositiveButton("Close",null).show();return;}
         String[] names=new String[capturedHistory.size()];for(int i=0;i<names.length;i++){try{JSONObject o=new JSONObject(capturedHistory.get(i));names[i]=o.optString("capturedAt")+" · "+o.optJSONArray("bluetooth").length()+" BT";}catch(Exception ex){names[i]="Saved report";}}
-        new AlertDialog.Builder(this).setTitle("Session history").setItems(names,(d,i)->{try{JSONObject report=new JSONObject(capturedHistory.get(i));new AlertDialog.Builder(this).setTitle(names[i]).setItems(new String[]{"Review report","Export JSON","Export CSV","Delete snapshot"},(x,j)->{if(j==0){new AlertDialog.Builder(this).setTitle("Saved inventory").setMessage(report.toString()).setPositiveButton("Close",null).show();}else if(j==1||j==2)exportReport(report,j==2);else{capturedHistory.remove(i);getPreferences(MODE_PRIVATE).edit().putString("history",new JSONArray(capturedHistory).toString()).apply();}}).setNegativeButton("Close",null).show();}catch(Exception ignored){}}).setNegativeButton("Close",null).show();
+        new AlertDialog.Builder(this).setTitle("Session history").setItems(names,(d,i)->{try{JSONObject report=new JSONObject(capturedHistory.get(i));if(redact&&!report.optBoolean("redacted",false)){Toast.makeText(this,"Turn redaction off to access this previously unredacted snapshot.",Toast.LENGTH_LONG).show();return;}new AlertDialog.Builder(this).setTitle(names[i]).setItems(new String[]{"Review report","Export JSON","Export CSV","Delete snapshot"},(x,j)->{if(j==0){new AlertDialog.Builder(this).setTitle("Saved inventory").setMessage(report.toString()).setPositiveButton("Close",null).show();}else if(j==1||j==2)exportReport(report,j==2);else{capturedHistory.remove(i);getPreferences(MODE_PRIVATE).edit().putString("history",new JSONArray(capturedHistory).toString()).apply();}}).setNegativeButton("Close",null).show();}catch(Exception ignored){}}).setNegativeButton("Close",null).show();
     }
     private void exportReport(JSONObject report,boolean asCsv){
         exportData=asCsv?csvReport(report):report.toString();Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType(asCsv?"text/csv":"application/json");i.putExtra(Intent.EXTRA_TITLE,"signalhunt-"+System.currentTimeMillis()+(asCsv?".csv":".json"));startActivityForResult(i,EXPORT_REQUEST);
@@ -431,6 +445,74 @@ public class MainActivity extends Activity {
     private void writeExport(int result,Intent data){
         String payload=exportData;exportData=null;if(result!=RESULT_OK||data==null||data.getData()==null||payload==null)return;
         try(OutputStream out=getContentResolver().openOutputStream(data.getData(),"w")){if(out==null)throw new IOException("No destination");out.write(payload.getBytes(StandardCharsets.UTF_8));Toast.makeText(this,"Report exported",Toast.LENGTH_SHORT).show();}catch(IOException|SecurityException e){Toast.makeText(this,"Could not save report",Toast.LENGTH_LONG).show();}
+    }
+
+    private String alias(String value){if(value==null||value.isEmpty())return "";if(value.equals("Host")||value.equals("Controller"))return value;String key=aliases.get(value);if(key==null){key=String.format(Locale.US,"ID-%04d",aliases.size()+1);aliases.put(value,key);}return key;}
+    private String mask(String value){return redact?alias(value):value;}
+    private void buildPacketPane(){
+        packetPane.addView(text("PACKET ANALYZER",21,GREEN,true));
+        packetPane.addView(text("Import a PCAP, PCAPNG or Android HCI snoop file from your authorized lab. This analyzes packet headers offline; live Android network interception is not implemented.",13,MUTED,false));
+        LinearLayout buttons=row();Button open=button("Import capture",true),export=button("Export packets",false);weight(buttons,open);weight(buttons,export);packetPane.addView(buttons);
+        open.setOnClickListener(v->{if(importing)return;Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("*/*");startActivityForResult(i,IMPORT_CAPTURE);});
+        export.setOnClickListener(v->{if(packets.isEmpty()){Toast.makeText(this,"Import packets first",Toast.LENGTH_SHORT).show();return;}new AlertDialog.Builder(this).setTitle("Packet report").setItems(new String[]{"JSON","CSV"},(d,w)->exportPackets(w==1)).setNegativeButton("Cancel",null).show();});
+        packetSummary=text("0 packets",15,GREEN,true);packetPane.addView(packetSummary);EditText search=new EditText(this);search.setSingleLine(true);search.setHint("Filter protocol or displayed identifier");search.setTextSize(14);search.setTextColor(TEXT);search.setHintTextColor(MUTED);packetPane.addView(search);
+        search.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int a,int b,int c){packetFilter=s.toString();renderPackets();}public void afterTextChanged(Editable e){}});
+        ListView list=new ListView(this);packetAdapter=new ArrayAdapter<>(this,android.R.layout.simple_list_item_1,packetLines);list.setAdapter(packetAdapter);packetPane.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        packetPane.addView(text("Header metadata only · up to 20,000 records per import · latest 2,000 visible",12,MUTED,false));
+    }
+    private void importCapture(Intent data){
+        if(data==null||data.getData()==null||importing)return;importing=true;packetSummary.setText("Reading capture…");android.net.Uri uri=data.getData();
+        new Thread(()->{
+            try(InputStream raw=getContentResolver().openInputStream(uri)){
+                if(raw==null)throw new IOException("No file");BufferedInputStream input=new BufferedInputStream(raw);input.mark(1);int first=input.read();input.reset();List<PacketReader.Packet> parsed=first=='{'?readPacketJson(input):PacketReader.read(input);
+                main.post(()->{if(isFinishing()||isDestroyed())return;packets.clear();packets.addAll(parsed);importing=false;renderPackets();});
+            }catch(Exception e){main.post(()->{if(isFinishing()||isDestroyed())return;importing=false;packetSummary.setText("Import error: "+e.getMessage());});}
+        },"signalhunt-import").start();
+    }
+    private List<PacketReader.Packet> readPacketJson(InputStream in)throws Exception{
+        ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] chunk=new byte[8192];int n;while((n=in.read(chunk))!=-1){if(out.size()+n>8*1024*1024)throw new IOException("Report exceeds 8 MB");out.write(chunk,0,n);}
+        JSONObject root=new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8));JSONArray rows=root.optJSONArray("packets");if(rows==null)throw new IOException("No packet array");List<PacketReader.Packet> result=new ArrayList<>();
+        for(int i=0;i<Math.min(rows.length(),PacketReader.MAX_RECORDS);i++){JSONObject r=rows.optJSONObject(i);if(r==null)continue;PacketReader.Packet p=new PacketReader.Packet();p.src=sanitize(r.optString("source"));p.dst=sanitize(r.optString("destination"));p.protocol=sanitize(r.optString("protocol","Other"));p.sport=r.optInt("source_port",-1);p.dport=r.optInt("destination_port",-1);p.length=Math.max(0,r.optLong("bytes"));p.flags=sanitize(r.optString("flags"));p.time=r.optDouble("time",Double.NaN);result.add(p);}return result;
+    }
+    private void renderPackets(){
+        if(packetAdapter==null)return;packetLines.clear();Map<String,Integer> counts=new LinkedHashMap<>();long bytes=0;
+        for(PacketReader.Packet p:packets){counts.put(p.protocol,counts.containsKey(p.protocol)?counts.get(p.protocol)+1:1);bytes+=p.length;}
+        String q=packetFilter.toLowerCase(Locale.ROOT);for(int i=Math.max(0,packets.size()-2000);i<packets.size();i++){PacketReader.Packet p=packets.get(i);String line=p.protocol+"  ·  "+p.length+" B  "+p.flags+"\n"+mask(p.src)+(p.sport>=0?":"+p.sport:"")+"  →  "+mask(p.dst)+(p.dport>=0?":"+p.dport:"");if(line.toLowerCase(Locale.ROOT).contains(q))packetLines.add(line);}
+        packetSummary.setText(packets.size()+" packets · "+bytes+" bytes · "+counts);packetAdapter.notifyDataSetChanged();
+    }
+    private JSONArray packetJson()throws JSONException{
+        JSONArray arr=new JSONArray();for(PacketReader.Packet p:packets){JSONObject r=new JSONObject();r.put("time",(Double.isNaN(p.time)||Double.isInfinite(p.time))?JSONObject.NULL:p.time);r.put("source",mask(p.src));r.put("destination",mask(p.dst));r.put("protocol",p.protocol);r.put("source_port",p.sport<0?JSONObject.NULL:p.sport);r.put("destination_port",p.dport<0?JSONObject.NULL:p.dport);r.put("bytes",p.length);r.put("flags",p.flags);arr.put(r);}return arr;
+    }
+    private void exportPackets(boolean asCsv){
+        try{if(asCsv){StringBuilder b=new StringBuilder("time,source,destination,protocol,source_port,destination_port,bytes,flags\r\n");JSONArray a=packetJson();for(int i=0;i<a.length();i++){JSONObject r=a.getJSONObject(i);String[] keys={"time","source","destination","protocol","source_port","destination_port","bytes","flags"};for(int k=0;k<keys.length;k++){if(k>0)b.append(",");b.append(csv(r.optString(keys[k],"")));}b.append("\r\n");}exportData=b.toString();}else{JSONObject r=new JSONObject();r.put("schema","signalhunt-v3");r.put("redacted",redact);r.put("packets",packetJson());exportData=r.toString();}Intent file=new Intent(Intent.ACTION_CREATE_DOCUMENT);file.addCategory(Intent.CATEGORY_OPENABLE);file.setType(asCsv?"text/csv":"application/json");file.putExtra(Intent.EXTRA_TITLE,"signalhunt-packets-"+System.currentTimeMillis()+(asCsv?".csv":".json"));startActivityForResult(file,EXPORT_REQUEST);}catch(JSONException e){Toast.makeText(this,"Could not create report",Toast.LENGTH_SHORT).show();}
+    }
+    private static String ipv4(long n){return ((n>>>24)&255)+"."+((n>>>16)&255)+"."+((n>>>8)&255)+"."+(n&255);}
+    private static String subnetCalc(String input){String[] a=input.trim().split("/");if(a.length!=2)throw new IllegalArgumentException();String[] parts=a[0].split("\\.");if(parts.length!=4)throw new IllegalArgumentException();long ip=0;for(String x:parts){int n=Integer.parseInt(x);if(n<0||n>255)throw new IllegalArgumentException();ip=(ip<<8)|n;}int prefix=Integer.parseInt(a[1]);if(prefix<0||prefix>32)throw new IllegalArgumentException();long mask=prefix==0?0:(0xffffffffL<<(32-prefix))&0xffffffffL;long network=ip&mask;long last=network|(~mask&0xffffffffL);return "Network: "+ipv4(network)+"/"+prefix+"\nFirst: "+ipv4(network)+"\nLast: "+ipv4(last)+"\nNetmask: "+ipv4(mask)+"\nAddresses: "+(last-network+1);}
+    private void showWifi(){
+        if(checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.ACCESS_COARSE_LOCATION,Manifest.permission.ACCESS_FINE_LOCATION},WIFI_PERMISSION);return;}
+        android.net.wifi.WifiManager wm=(android.net.wifi.WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);if(wm==null)return;
+        try{
+            List<android.net.wifi.ScanResult> aps=wm.getScanResults();Collections.sort(aps,(a,b)->Integer.compare(b.level,a.level));StringBuilder s=new StringBuilder("OS-cached survey; results may be stale.\n\n");
+            long now=SystemClock.elapsedRealtime()*1000;
+            for(android.net.wifi.ScanResult a:aps){s.append(mask(sanitize(a.SSID==null?"Hidden":a.SSID))).append("  ").append(mask(a.BSSID==null?"Unknown":a.BSSID)).append("\n").append(a.level).append(" dBm · ").append(a.frequency).append(" MHz · ").append(a.capabilities).append(" · age ").append(Math.max(0,(now-a.timestamp)/1000000)).append(" s\n\n");if(s.length()>18000){s.append("More APs omitted");break;}}
+            new AlertDialog.Builder(this).setTitle("Wi-Fi survey").setMessage(s.toString()).setNeutralButton("Request refresh",(d,w)->{try{boolean ok=wm.startScan();Toast.makeText(this,ok?"Scan requested; wait a few seconds and reopen survey":"Scan denied or throttled by Android",Toast.LENGTH_LONG).show();}catch(RuntimeException e){Toast.makeText(this,"Wi-Fi permission unavailable",Toast.LENGTH_SHORT).show();}}).setPositiveButton("Close",null).show();
+        }catch(RuntimeException e){Toast.makeText(this,"Enable Wi-Fi, precise Location and Location services.",Toast.LENGTH_LONG).show();}
+    }
+    private void inspectGatt(Device d){
+        if(!d.paired||!d.ble||!permitted()||redact){Toast.makeText(this,"Requires paired BLE device with redaction off.",Toast.LENGTH_LONG).show();return;}
+        new AlertDialog.Builder(this).setTitle("Inspect authorized device?").setMessage("Connect only to your own or an authorized lab device. Stops discovery, reads service and characteristic metadata, no writes or pairing attempts.").setPositiveButton("Inspect",(x,w)->{if(running)stop();reader.cancel();explorer.start(this,bluetooth.getRemoteDevice(d.address),report->{if(!isFinishing())new AlertDialog.Builder(this).setTitle("GATT service explorer").setMessage(report).setPositiveButton("Close",null).show();});}).setNegativeButton("Cancel",null).show();
+    }
+    private String decodeAD(byte[] raw){
+        if(raw==null)return "Not advertised";StringBuilder b=new StringBuilder();int i=0;
+        while(i<raw.length){int len=raw[i]&255;if(len==0)break;if(i+len>=raw.length){b.append("Malformed/truncated AD structure\n");break;}int type=raw[i+1]&255;byte[] bytes=Arrays.copyOfRange(raw,i+2,i+len+1);b.append(String.format(Locale.US,"0x%02X",type)).append(" (").append(bytes.length).append(" B) ");
+            if(type==1&&bytes.length>0){int f=bytes[0]&255;b.append("Flags: ").append((f&1)!=0?"Limited-discoverable ":"").append((f&2)!=0?"General-discoverable ":"").append((f&4)!=0?"BR/EDR unsupported ":"");}
+            else if(type==0x19&&bytes.length>=2)b.append("Appearance code ").append((bytes[0]&255)+((bytes[1]&255)<<8)).append(" ");
+            else if(type==8||type==9)b.append("Local name ");
+            else if(type==0xff)b.append("Manufacturer data ");
+            else if(type==0x16||type==0x20||type==0x21)b.append("Service data ");
+            else if(type==2||type==3||type==4||type==5||type==6||type==7)b.append("Service UUID list ");
+            b.append(hex(bytes)).append("\n");i+=len+1;
+        }return b.toString();
     }
 
     private class DeviceAdapter extends BaseAdapter {
@@ -455,6 +537,6 @@ public class MainActivity extends Activity {
     }
     private final Runnable beep=new Runnable(){public void run(){Device d=devices.get(target);long now=SystemClock.elapsedRealtime();if(running&&audio&&tones!=null&&d!=null&&d.fresh(now)){long wait=(long)Math.max(150,Math.min(1500,1300-(d.smooth+100)*17));if(now-lastTone>=wait){tones.startTone(ToneGenerator.TONE_PROP_BEEP,70);lastTone=now;}}main.postDelayed(this,100);}};
     @Override protected void onStart(){super.onStart();main.removeCallbacks(beep);main.post(beep);}
-    @Override protected void onStop(){if(running)stop();if(lan!=null&&lan.running())lan.stop();if(reader!=null)reader.cancel();if(labInput!=null){labInput.setText("");labOutput.setText("");}main.removeCallbacks(beep);super.onStop();}
-    @Override protected void onDestroy(){if(running)stop();if(lan!=null&&lan.running())lan.stop();if(reader!=null)reader.cancel();main.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(tones!=null)tones.release();super.onDestroy();}
+    @Override protected void onStop(){if(running)stop();if(lan!=null&&lan.running())lan.stop();if(reader!=null)reader.cancel();if(explorer!=null)explorer.cancel();if(labInput!=null){labInput.setText("");labOutput.setText("");}main.removeCallbacks(beep);super.onStop();}
+    @Override protected void onDestroy(){if(running)stop();if(lan!=null&&lan.running())lan.stop();if(reader!=null)reader.cancel();if(explorer!=null)explorer.cancel();main.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(tones!=null)tones.release();super.onDestroy();}
 }

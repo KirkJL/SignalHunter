@@ -1,0 +1,10 @@
+FOR YOUR EXISTING FLAT SIGNALHUNTER REPO
+Upload these 12 files to repository ROOT, replacing matching names:
+MainActivity.java, SignalMath.java, LabTools.java, LanDiscovery.java,
+BleReader.java, PacketReader.java, GattExplorer.java,
+SignalMathTest.java, LabToolsTest.java, PacketReaderTest.java,
+AndroidManifest.xml, signalhunt_icon.png
+Then separately edit .github/workflows/build-apk.yml and replace ALL content
+with the included build-apk.yml. Commit and download SignalHunt-V3-APK
+from the successful Actions build. V3 installs beside V1 and V2.
+Do not only upload build-apk.yml to the root.
