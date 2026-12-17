@@ -1,4 +1,4 @@
-name: Build SignalHunt APK
+name: Build SignalHunt V3 APK
 
 on:
   workflow_dispatch:
@@ -18,10 +18,13 @@ jobs:
       - name: Reconstruct Android project
         run: |
           mkdir -p app/src/main/java/com/signalhunt/locator
+          mkdir -p app/src/main/res/drawable-nodpi
 
           cp AndroidManifest.xml app/src/main/AndroidManifest.xml
-          cp MainActivity.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java app/src/main/java/com/signalhunt/locator/
-          cp SignalMath.java app/src/main/java/com/signalhunt/locator/
+
+          cp MainActivity.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java PacketReader.java GattExplorer.java app/src/main/java/com/signalhunt/locator/
+
+          cp signalhunt_icon.png app/src/main/res/drawable-nodpi/signalhunt_icon.png
 
           cat > build.gradle <<'EOF'
           plugins {
@@ -39,11 +42,11 @@ jobs:
               compileSdk 35
 
               defaultConfig {
-                  applicationId 'com.signalhunt.locator'
+                  applicationId 'com.signalhunt.locator.v3'
                   minSdk 23
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 3
+                  versionName '3.0'
               }
 
               compileOptions {
@@ -76,6 +79,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SignalHunt-APK
+          name: SignalHunt-V3-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
