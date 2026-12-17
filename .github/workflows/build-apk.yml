@@ -20,7 +20,7 @@ jobs:
           mkdir -p app/src/main/java/com/signalhunt/locator
 
           cp AndroidManifest.xml app/src/main/AndroidManifest.xml
-          cp MainActivity.java app/src/main/java/com/signalhunt/locator/
+          cp MainActivity.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java app/src/main/java/com/signalhunt/locator/
           cp SignalMath.java app/src/main/java/com/signalhunt/locator/
 
           cat > build.gradle <<'EOF'
