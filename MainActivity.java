@@ -6,6 +6,9 @@ import android.bluetooth.*;
 import android.bluetooth.le.*;
 import android.content.*;
 import android.content.pm.PackageManager;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import org.json.*;
 import android.graphics.Color;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -28,6 +31,22 @@ public class MainActivity extends Activity {
     private final Map<String,Device> devices=new LinkedHashMap<>();
     private final List<Device> visible=new ArrayList<>();
     private final Set<String> ignored=new HashSet<>();
+    private final Set<String> watch=new HashSet<>(), watchPresent=new HashSet<>(), known=new HashSet<>();
+    private final List<String> marks=new ArrayList<>();
+    private final Map<String,String> labels=new HashMap<>();
+    private LinearLayout btPane,hunterPane,networkPane,lanRows,labPane;
+    private EditText labInput; private TextView labOutput;
+    private TextView hunterEmpty, hunterStats, markerText, lanStatus, lanSummary;
+    private Button[] tabButtons;
+    private Button networkScan,networkStop;
+    private LanDiscovery lan;
+    private BleReader reader;
+    private int activeTab=0;
+    private boolean targetWasFresh=false;
+    private String previousTarget=null, exportData=null;
+    private double ref=-59, exponent=2.5;
+    private static final int EXPORT_REQUEST=21;
+    private final ArrayList<String> capturedHistory=new ArrayList<>();
     private BluetoothAdapter bluetooth;
     private BluetoothLeScanner scanner;
     private boolean running=false, bleActive=false, classicActive=false, receiverRegistered=false, hidePaired=false, showIgnored=false, audio=false;
@@ -47,21 +66,23 @@ public class MainActivity extends Activity {
 
     private static class Device {
         final String address;
-        String name="", deviceType="Unknown", manufacturer="", service="", raw="";
-        boolean paired, ble, classic, lastBle;
+        String name="", nickname="", company="", advertising="Not advertised", deviceType="Unknown", manufacturer="", service="", raw="";
+        boolean paired, ble, classic, lastBle, isNew;
+        Integer battery; String batterySource="Not read";
+        int min=127; double sum=0, sumSq=0, intervalMs=Double.NaN; long lastBleTimestamp=0;
         long firstSeen, lastSeen, samples, lastDetected;
         int rssi, peak=-128, tx=Integer.MIN_VALUE;
         double smooth=Double.NaN;
         final ArrayList<Double> history=new ArrayList<>();
         Device(String address){this.address=address;}
-        String label(){return name.isEmpty()?"Unnamed device":name;}
+        String label(){return !nickname.isEmpty()?nickname:name.isEmpty()?"Unnamed device":name;}
         String protocol(){return ble&&classic?"BLE + Classic":ble?"BLE":classic?"Classic":"Known only";}
         boolean fresh(long now){return SignalMath.fresh(lastSeen,now,lastBle);}
         void sample(int value,boolean viaBle,long now){
             lastDetected=now;if(!SignalMath.valid(value))return;
             if(firstSeen==0)firstSeen=now;
             if(lastSeen==0||!fresh(now)||viaBle!=lastBle)smooth=Double.NaN;
-            lastSeen=now;lastBle=viaBle;rssi=value;peak=Math.max(peak,value);
+            lastSeen=now;lastBle=viaBle;rssi=value;peak=Math.max(peak,value);min=Math.min(min,value);sum+=value;sumSq+=(double)value*value;
             smooth=SignalMath.smooth(smooth,value);samples++;
             history.add(smooth); if(history.size()>120)history.remove(0);
         }
@@ -73,6 +94,12 @@ public class MainActivity extends Activity {
         ignored.addAll(getPreferences(MODE_PRIVATE).getStringSet("ignored",Collections.emptySet()));
         deadline=getPreferences(MODE_PRIVATE).getLong("deadline",System.currentTimeMillis()+17*3600000L);
         getPreferences(MODE_PRIVATE).edit().putLong("deadline",deadline).apply();
+        watch.addAll(getPreferences(MODE_PRIVATE).getStringSet("watch",Collections.emptySet()));
+        known.addAll(getPreferences(MODE_PRIVATE).getStringSet("known",Collections.emptySet()));
+        ref=getPreferences(MODE_PRIVATE).getFloat("ref",-59);exponent=getPreferences(MODE_PRIVATE).getFloat("exponent",2.5f);
+        try{JSONArray a=new JSONArray(getPreferences(MODE_PRIVATE).getString("history","[]"));for(int i=0;i<a.length();i++)capturedHistory.add(a.getString(i));}catch(JSONException ignored){}
+        reader=new BleReader(main);
+        lan=new LanDiscovery(this,main,()->{if(lanRows!=null)renderNetwork();});
         buildUi();
         IntentFilter f=new IntentFilter();f.addAction(BluetoothDevice.ACTION_FOUND);f.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
         f.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);f.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
@@ -86,36 +113,52 @@ public class MainActivity extends Activity {
     private TextView text(String value,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(Typeface.DEFAULT,Typeface.BOLD);return t;}
     private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
     private LinearLayout row(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.HORIZONTAL);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
-    private Button button(String label,boolean primary){Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextColor(primary?BG:TEXT);b.setTextSize(14);b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(primary?GREEN:PANEL));return b;}
+    private Button button(String label,boolean primary){Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextColor(primary?BG:TEXT);b.setTextSize(13);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(dp(5),dp(6),dp(5),dp(6));b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(primary?GREEN:PANEL));return b;}
     private void weight(LinearLayout l,View v){l.addView(v,new LinearLayout.LayoutParams(0,-2,1));}
     private void gap(LinearLayout l,int d){View v=new View(this);l.addView(v,new LinearLayout.LayoutParams(1,dp(d)));}
     private void buildUi(){
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout root=column();root.setBackgroundColor(BG);root.setPadding(dp(16),dp(10),dp(16),dp(8));setContentView(root);
-        LinearLayout header=row();LinearLayout title=column();title.addView(text("SignalHunt",27,GREEN,true));title.addView(text("Native Bluetooth locator",13,MUTED,false));weight(header,title);
+        LinearLayout header=row();LinearLayout title=column();title.addView(text("SignalHunt",27,GREEN,true));title.addView(text("WIRELESS DIAGNOSTICS  /  V2",12,MUTED,true));weight(header,title);
         countdown=text("",17,AMBER,true);countdown.setTypeface(Typeface.MONOSPACE);header.addView(countdown);countdown.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Restart 17-hour search timer?").setPositiveButton("Reset",(d,w)->{deadline=System.currentTimeMillis()+17*3600000L;getPreferences(MODE_PRIVATE).edit().putLong("deadline",deadline).apply();}).setNegativeButton("Cancel",null).show());root.addView(header);
         gap(root,8);
-        LinearLayout actions=row();scanBtn=button("Start scan",true);stopBtn=button("Stop",false);weight(actions,scanBtn);weight(actions,stopBtn);root.addView(actions);
+        LinearLayout nav=row();tabButtons=new Button[]{button("Bluetooth",true),button("Network",false),button("Hunter",false),button("Lab",false)};
+        for(int i=0;i<tabButtons.length;i++){final int t=i;weight(nav,tabButtons[i]);tabButtons[i].setOnClickListener(v->switchTab(t));}root.addView(nav);gap(root,8);
+        btPane=column();root.addView(btPane,new LinearLayout.LayoutParams(-1,0,1));
+        networkPane=column();root.addView(networkPane,new LinearLayout.LayoutParams(-1,0,1));
+        hunterPane=column();root.addView(hunterPane,new LinearLayout.LayoutParams(-1,0,1));
+        labPane=column();root.addView(labPane,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout actions=row();scanBtn=button("Start scan",true);stopBtn=button("Stop",false);weight(actions,scanBtn);weight(actions,stopBtn);btPane.addView(actions);
         scanBtn.setOnClickListener(v->begin());stopBtn.setOnClickListener(v->stop());
-        status=text("Ready · scan for BLE advertisements and Classic discoverable devices.",13,MUTED,false);root.addView(status);gap(root,8);
-        targetPanel=column();targetPanel.setPadding(dp(12),dp(8),dp(12),dp(8));targetPanel.setBackground(bg(PANEL,12));
-        targetName=text("Target",18,TEXT,true);targetSignal=text("—",30,GREEN,true);targetSignal.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);targetMeta=text("",13,MUTED,false);targetTrend=text("",14,AMBER,true);
+        status=text("Ready · scan for BLE advertisements and Classic discoverable devices.",13,MUTED,false);btPane.addView(status);gap(btPane,8);
+        targetPanel=column();targetPanel.setPadding(dp(16),dp(16),dp(16),dp(12));targetPanel.setBackground(bg(PANEL,12));
+        targetName=text("Target",18,TEXT,true);targetSignal=text("—",32,GREEN,true);targetSignal.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);targetMeta=text("",13,MUTED,false);targetTrend=text("",14,AMBER,true);
         targetPanel.addView(targetName);targetPanel.addView(targetSignal);targetPanel.addView(targetMeta);targetPanel.addView(targetTrend);
-        graph=new SignalGraph(this);targetPanel.addView(graph,new LinearLayout.LayoutParams(-1,dp(60)));
+        graph=new SignalGraph(this);targetPanel.addView(graph,new LinearLayout.LayoutParams(-1,dp(150)));
+        hunterStats=text("",14,MUTED,false);targetPanel.addView(hunterStats);gap(targetPanel,8);
         LinearLayout targetButtons=row();soundBtn=button("Sound off",false);ignoreBtn=button("Ignore",false);Button details=button("Info",false);Button unlock=button("Unlock",false);
-        weight(targetButtons,soundBtn);weight(targetButtons,ignoreBtn);weight(targetButtons,details);weight(targetButtons,unlock);targetPanel.addView(targetButtons);
+        weight(targetButtons,soundBtn);weight(targetButtons,ignoreBtn);targetPanel.addView(targetButtons);LinearLayout targetMore=row();weight(targetMore,details);weight(targetMore,unlock);targetPanel.addView(targetMore);
         soundBtn.setOnClickListener(v->{audio=!audio;if(audio&&tones==null){try{tones=new ToneGenerator(AudioManager.STREAM_MUSIC,35);}catch(RuntimeException e){audio=false;}}updateTarget();});
         ignoreBtn.setOnClickListener(v->{Device d=devices.get(target);if(d!=null){toggleIgnore(d);if(ignored.contains(d.address)&&!showIgnored){target=null;audio=false;}update();}});
-        details.setOnClickListener(v->{Device d=devices.get(target);if(d!=null)showDetails(d);});unlock.setOnClickListener(v->{target=null;audio=false;update();});root.addView(targetPanel);targetPanel.setVisibility(View.GONE);
-        gap(root,7);
-        filter=new EditText(this);filter.setSingleLine(true);filter.setHint("Filter name, address, type");filter.setTextSize(15);filter.setTextColor(TEXT);filter.setHintTextColor(MUTED);filter.setPadding(dp(12),dp(8),dp(12),dp(8));filter.setBackground(bg(PANEL,9));root.addView(filter,new LinearLayout.LayoutParams(-1,dp(44)));filter.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int a,int b,int c){updateList();}public void afterTextChanged(Editable e){}});
-        LinearLayout filters=row();CheckBox paired=new CheckBox(this);paired.setText("Hide paired");paired.setTextColor(TEXT);CheckBox hidden=new CheckBox(this);hidden.setText("Show ignored");hidden.setTextColor(TEXT);weight(filters,paired);weight(filters,hidden);root.addView(filters);
+        details.setOnClickListener(v->{Device d=devices.get(target);if(d!=null)showDetails(d);});unlock.setOnClickListener(v->{target=null;audio=false;update();});LinearLayout tools=row();Button mark=button("Mark spot",false),cal=button("Calibrate",false);weight(tools,mark);weight(tools,cal);targetPanel.addView(tools);
+        mark.setOnClickListener(v->markSpot());cal.setOnClickListener(v->calibrate());
+        markerText=text("",14,MUTED,false);targetPanel.addView(markerText);
+        hunterEmpty=text("Select a detected device in Bluetooth to begin tracking.",18,MUTED,true);hunterPane.addView(hunterEmpty);
+        ScrollView hunterScroll=new ScrollView(this);hunterScroll.setFillViewport(false);hunterScroll.addView(targetPanel);hunterPane.addView(hunterScroll,new LinearLayout.LayoutParams(-1,0,1));targetPanel.setVisibility(View.GONE);
+        TextView htip=text("Move slowly. Signal is proximity, never direction or a measured distance.",13,MUTED,false);hunterPane.addView(htip);
+        gap(btPane,7);
+        filter=new EditText(this);filter.setSingleLine(true);filter.setHint("Filter name, address, type");filter.setTextSize(15);filter.setTextColor(TEXT);filter.setHintTextColor(MUTED);filter.setPadding(dp(12),dp(8),dp(12),dp(8));filter.setBackground(bg(PANEL,9));btPane.addView(filter,new LinearLayout.LayoutParams(-1,dp(44)));filter.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int a,int b,int c){updateList();}public void afterTextChanged(Editable e){}});
+        LinearLayout filters=row();CheckBox paired=new CheckBox(this);paired.setText("Hide paired");paired.setTextColor(TEXT);CheckBox hidden=new CheckBox(this);hidden.setText("Show ignored");hidden.setTextColor(TEXT);weight(filters,paired);weight(filters,hidden);btPane.addView(filters);
         paired.setOnCheckedChangeListener((b,c)->{hidePaired=c;updateList();});hidden.setOnCheckedChangeListener((b,c)->{showIgnored=c;updateList();});
-        total=text("No devices yet",14,MUTED,true);root.addView(total);
-        ListView list=new ListView(this);list.setDivider(new android.graphics.drawable.ColorDrawable(BG));list.setDividerHeight(dp(6));list.setCacheColorHint(Color.TRANSPARENT);listAdapter=new DeviceAdapter();list.setAdapter(listAdapter);root.addView(list,new LinearLayout.LayoutParams(-1,0,1));
-        list.setOnItemClickListener((p,v,pos,id)->{if(pos<visible.size()){target=visible.get(pos).address;update();}});
+        total=text("No devices yet",14,MUTED,true);btPane.addView(total);
+        ListView list=new ListView(this);list.setDivider(new android.graphics.drawable.ColorDrawable(BG));list.setDividerHeight(dp(6));list.setCacheColorHint(Color.TRANSPARENT);listAdapter=new DeviceAdapter();list.setAdapter(listAdapter);btPane.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        list.setOnItemClickListener((p,v,pos,id)->{if(pos<visible.size()){target=visible.get(pos).address;switchTab(2);update();}});
         list.setOnItemLongClickListener((p,v,pos,id)->{if(pos<visible.size())showDetails(visible.get(pos));return true;});
-        TextView footer=text("Distances are estimates · tap to lock · hold for details",12,MUTED,false);root.addView(footer);
+        TextView footer=text("Distances are estimates · tap to lock · hold for details",12,MUTED,false);btPane.addView(footer);
+        LinearLayout toolsBar=row();Button export=button("Export",false),history=button("History",false),watchBtn=button("Watchlist",false);
+        weight(toolsBar,export);weight(toolsBar,history);weight(toolsBar,watchBtn);root.addView(toolsBar);
+        export.setOnClickListener(v->exportDialog());history.setOnClickListener(v->historyDialog());watchBtn.setOnClickListener(v->watchDialog());
+        buildNetwork();buildLab();switchTab(0);
     }
     private String[] needed(){return Build.VERSION.SDK_INT>=31?new String[]{Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT,Manifest.permission.ACCESS_COARSE_LOCATION,Manifest.permission.ACCESS_FINE_LOCATION}:new String[]{Manifest.permission.ACCESS_FINE_LOCATION};}
     private boolean permitted(){for(String p:needed())if(checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED)return false;return true;}
@@ -127,14 +170,14 @@ public class MainActivity extends Activity {
             if(!bluetooth.isEnabled()){startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),ENABLE_BT);return;}
             LocationManager lm=(LocationManager)getSystemService(LOCATION_SERVICE);
             boolean locationOn=lm!=null&&(Build.VERSION.SDK_INT>=28?lm.isLocationEnabled():lm.isProviderEnabled(LocationManager.GPS_PROVIDER)||lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER));
-            if(!locationOn){new AlertDialog.Builder(this).setTitle("Turn on Location").setMessage("Android may require Location services for proximity scanning. SignalHunt does not read GPS or send anything online.").setPositiveButton("Settings",(d,w)->startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))).setNegativeButton("Scan anyway",(d,w)->startScanning()).show();return;}
+            if(!locationOn){new AlertDialog.Builder(this).setTitle("Turn on Location").setMessage("Android may require Location services for proximity scanning. SignalHunt does not read GPS. Network discovery runs only after you request it on Wi-Fi.").setPositiveButton("Settings",(d,w)->startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))).setNegativeButton("Scan anyway",(d,w)->startScanning()).show();return;}
             startScanning();
         }catch(SecurityException e){setIdle("Bluetooth permission denied. Allow Nearby devices and precise Location.");}
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){super.onRequestPermissionsResult(request,permissions,grants);if(request==PERMISSIONS){if(permitted())begin();else setIdle("Allow Nearby devices and precise Location in Settings > Apps > SignalHunt > Permissions, then scan.");}}
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==ENABLE_BT){if(result==RESULT_OK)begin();else setIdle("Bluetooth was not enabled.");}}
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==ENABLE_BT){if(result==RESULT_OK)begin();else setIdle("Bluetooth was not enabled.");}else if(request==EXPORT_REQUEST)writeExport(result,data);}
     private void startScanning(){
-        if(running)return;running=true;generation++;int session=generation;
+        if(running)return;if(reader!=null)reader.cancel();running=true;generation++;int session=generation;
         bleState="Starting";classicState="Starting";addPaired();
         try{
             scanner=bluetooth.getBluetoothLeScanner();
@@ -164,28 +207,38 @@ public class MainActivity extends Activity {
     }
     private void addPaired(){try{for(BluetoothDevice b:bluetooth.getBondedDevices())fromBluetooth(b);}catch(RuntimeException ignored){}}
     private Device fromBluetooth(BluetoothDevice b){
-        String address=b.getAddress();Device d=devices.get(address);if(d==null){d=new Device(address);devices.put(address,d);}
+        String address=b.getAddress();Device d=devices.get(address);if(d==null){d=new Device(address);d.nickname=getPreferences(MODE_PRIVATE).getString("label:"+address,"");d.isNew=!known.contains(address);devices.put(address,d);}
         try{String name=b.getName();if(name!=null&&!name.trim().isEmpty()&&d.name.isEmpty())d.name=sanitize(name);d.paired=b.getBondState()==BluetoothDevice.BOND_BONDED;BluetoothClass c=b.getBluetoothClass();if(c!=null)d.deviceType=type(c.getMajorDeviceClass(),c.getDeviceClass());}catch(RuntimeException ignored){}
         return d;
     }
-    private static String sanitize(String name){return name.replaceAll("[\\p{Cntrl}\\p{Cf}]"," ").trim();}
+    private static String sanitize(String name){String clean=name.replaceAll("[\\p{Cntrl}\\p{Cf}]"," ").trim();return clean.length()>160?clean.substring(0,160):clean;}
     private static String type(int major,int minor){
         switch(major){case 0x100:return "Computer / tablet";case 0x200:return "Phone";case 0x300:return "Network";case 0x400:return "Audio / video";case 0x500:return (minor&0x3c)==0x08?"Gamepad":(minor&0x3c)==0x04?"Joystick":"Peripheral";case 0x600:return "Imaging";case 0x700:return "Wearable";case 0x800:return "Toy";case 0x900:return "Health device";default:return "Unknown";}
     }
     private void receiveBle(ScanResult r){
         if(r==null||r.getDevice()==null)return;
         Device d=fromBluetooth(r.getDevice());d.ble=true;ScanRecord rec=r.getScanRecord();
+        long received=r.getTimestampNanos();
+        if(d.lastBleTimestamp>0&&received>d.lastBleTimestamp){double delta=(received-d.lastBleTimestamp)/1e6;d.intervalMs=Double.isNaN(d.intervalMs)?delta:d.intervalMs*.8+delta*.2;}
+        if(received>d.lastBleTimestamp)d.lastBleTimestamp=received;
+        if(Build.VERSION.SDK_INT>=26){
+            d.advertising=(r.isConnectable()?"Connectable":"Non-connectable")+" · "+(r.isLegacy()?"Legacy":"Extended")+" · PHY "+phy(r.getPrimaryPhy())+" / "+phy(r.getSecondaryPhy());
+            if(r.getAdvertisingSid()!=ScanResult.SID_NOT_PRESENT)d.advertising+=" · SID "+r.getAdvertisingSid();
+            if(r.getPeriodicAdvertisingInterval()>0)d.advertising+=" · periodic "+(r.getPeriodicAdvertisingInterval()*1.25)+" ms";
+            if(r.getTxPower()!=ScanResult.TX_POWER_NOT_PRESENT)d.tx=r.getTxPower();
+        }
         if(rec!=null){
             String name=rec.getDeviceName();if(name!=null&&!name.trim().isEmpty())d.name=sanitize(name);
             if(rec.getTxPowerLevel()!=Integer.MIN_VALUE)d.tx=rec.getTxPowerLevel();
             android.util.SparseArray<byte[]> m=rec.getManufacturerSpecificData();StringBuilder companies=new StringBuilder();
             if(m!=null){for(int i=0;i<m.size();i++){if(i>0)companies.append("\n");companies.append(String.format(Locale.US,"Company 0x%04X",m.keyAt(i))).append(" · ").append(hex(m.valueAt(i)));}}
-            if(companies.length()>0)d.manufacturer=companies.toString();
-            if(rec.getServiceUuids()!=null)d.service=rec.getServiceUuids().toString();
+            if(companies.length()>0){d.manufacturer=companies.toString();d.company=companyName(m.keyAt(0));}
+            // Do not guess battery level from arbitrary service data; standard GATT read is explicit.
+            d.service=rec.getServiceUuids()==null?"":rec.getServiceUuids().toString();
             if(rec.getServiceData()!=null&&!rec.getServiceData().isEmpty()){StringBuilder data=new StringBuilder(d.service);for(Map.Entry<ParcelUuid,byte[]> e:rec.getServiceData().entrySet())data.append("\n").append(e.getKey()).append(" · ").append(hex(e.getValue()));d.service=data.toString();}
             if(rec.getBytes()!=null)d.raw=hex(rec.getBytes());
         }
-        d.sample(r.getRssi(),true,SystemClock.elapsedRealtime());
+        d.sample(r.getRssi(),true,SystemClock.elapsedRealtime());remember(d);
     }
     private static String hex(byte[] bytes){if(bytes==null)return "";StringBuilder b=new StringBuilder();for(byte v:bytes)b.append(String.format(Locale.US,"%02X ",v&255));return b.toString().trim();}
     private BluetoothDevice extract(Intent i){if(Build.VERSION.SDK_INT>=33)return i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE,BluetoothDevice.class);return i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);}
@@ -198,13 +251,13 @@ public class MainActivity extends Activity {
         if(BluetoothDevice.ACTION_FOUND.equals(a)){
             Device d=fromBluetooth(b);try{int t=b.getType();if(t==BluetoothDevice.DEVICE_TYPE_LE)d.ble=true;else d.classic=true;}catch(RuntimeException e){d.classic=true;}String name=i.getStringExtra(BluetoothDevice.EXTRA_NAME);if(name!=null&&!name.trim().isEmpty())d.name=sanitize(name);
             // Android's inquiry can report BLE too. Do not overwrite a fresh dedicated BLE RSSI with inquiry RSSI.
-            if(!d.lastBle||!d.fresh(SystemClock.elapsedRealtime()))d.sample(i.getShortExtra(BluetoothDevice.EXTRA_RSSI,Short.MIN_VALUE),false,SystemClock.elapsedRealtime());
+            if(!d.lastBle||!d.fresh(SystemClock.elapsedRealtime()))d.sample(i.getShortExtra(BluetoothDevice.EXTRA_RSSI,Short.MIN_VALUE),false,SystemClock.elapsedRealtime());remember(d);
         }else if(BluetoothDevice.ACTION_NAME_CHANGED.equals(a)||BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(a)){
             Device d=devices.get(b.getAddress());if(d!=null){fromBluetooth(b);String name=i.getStringExtra(BluetoothDevice.EXTRA_NAME);if(name!=null&&!name.trim().isEmpty())d.name=sanitize(name);}
         }
     }};
     private void toggleIgnore(Device d){if(!ignored.add(d.address))ignored.remove(d.address);getPreferences(MODE_PRIVATE).edit().putStringSet("ignored",new HashSet<>(ignored)).apply();}
-    private String distance(Device d){if(!d.fresh(SystemClock.elapsedRealtime()))return "—";double meters=SignalMath.distance(d.smooth,-59,2.5);return meters<.1?"<0.1 m":String.format(Locale.UK,"~%.1f m",meters);}
+    private String distance(Device d){if(!d.fresh(SystemClock.elapsedRealtime()))return "—";double meters=SignalMath.distance(d.smooth,ref,exponent);return meters<.1?"<0.1 m":String.format(Locale.UK,"~%.1f m",meters);}
     private String age(long time){if(time==0)return "Never detected";long s=Math.max(0,(SystemClock.elapsedRealtime()-time)/1000);return s<60?s+"s ago":(s/60)+"m "+s%60+"s ago";}
     private void update(){
         if(status==null)return;
@@ -212,31 +265,174 @@ public class MainActivity extends Activity {
         if(!running&&bluetooth==null)status.setText("No Bluetooth adapter available.");
         scanBtn.setEnabled(!running);stopBtn.setEnabled(running);scanBtn.setText(running?"Scanning…":"Start scan");
         long sec=Math.max(0,(deadline-System.currentTimeMillis()+999)/1000);
-        countdown.setText(String.format(Locale.UK,"%02d:%02d:%02d",sec/3600,(sec/60)%60,sec%60));updateList();updateTarget();
+        countdown.setText(String.format(Locale.UK,"%02d:%02d:%02d",sec/3600,(sec/60)%60,sec%60));updateList();updateTarget();checkWatch();if(lan!=null)lan.check();
     }
     private void updateList(){
         if(listAdapter==null)return;
         String q=filter.getText().toString().toLowerCase(Locale.ROOT);long now=SystemClock.elapsedRealtime();
         visible.clear();int active=0,hidden=0;
-        for(Device d:devices.values()){if(d.fresh(now))active++;if(ignored.contains(d.address))hidden++;if(!showIgnored&&ignored.contains(d.address)||hidePaired&&d.paired)continue;if(!(d.label()+" "+d.address+" "+d.deviceType+" "+d.manufacturer).toLowerCase(Locale.ROOT).contains(q))continue;visible.add(d);}
-        visible.sort((a,b)->{int f=Boolean.compare(b.fresh(now),a.fresh(now));if(f!=0)return f;double ar=Double.isNaN(a.smooth)?-999:a.smooth,br=Double.isNaN(b.smooth)?-999:b.smooth;int s=Double.compare(br,ar);return s!=0?s:a.address.compareTo(b.address);});
+        for(Device d:devices.values()){if(d.fresh(now))active++;if(ignored.contains(d.address))hidden++;if(!showIgnored&&ignored.contains(d.address)||hidePaired&&d.paired)continue;if(!(d.label()+" "+d.name+" "+d.address+" "+d.deviceType+" "+d.company+" "+d.manufacturer).toLowerCase(Locale.ROOT).contains(q))continue;visible.add(d);}
+        Collections.sort(visible,(a,b)->{int f=Boolean.compare(b.fresh(now),a.fresh(now));if(f!=0)return f;double ar=Double.isNaN(a.smooth)?-999:a.smooth,br=Double.isNaN(b.smooth)?-999:b.smooth;int s=Double.compare(br,ar);return s!=0?s:a.address.compareTo(b.address);});
         total.setText(active+" live signals · "+visible.size()+" shown · "+hidden+" ignored");
         listAdapter.notifyDataSetChanged();
     }
     private void updateTarget(){
-        Device d=devices.get(target);if(d==null){targetPanel.setVisibility(View.GONE);return;}
+        Device d=devices.get(target);if(d==null){targetPanel.setVisibility(View.GONE);hunterEmpty.setVisibility(View.VISIBLE);targetWasFresh=false;previousTarget=null;return;}
+        hunterEmpty.setVisibility(View.GONE);
         targetPanel.setVisibility(View.VISIBLE);targetName.setText(d.label()+" · "+d.protocol());
         long now=SystemClock.elapsedRealtime();boolean fresh=d.fresh(now);
         targetSignal.setText(fresh?Math.round(d.smooth)+" dBm  "+distance(d):"—  No current RSSI");
         targetMeta.setText(d.address+" · Peak "+(d.peak==-128?"—":d.peak+" dBm")+" · "+age(d.lastSeen));
         double previous=d.history.size()<2?d.smooth:d.history.get(Math.max(0,d.history.size()-5));double change=d.smooth-previous;
         targetTrend.setText(fresh?SignalMath.proximity(d.smooth)+(change>3?" · Getting stronger":change< -3?" · Getting weaker":" · Steady"):d.lastSeen>0?"Signal stale — move slowly or wait for next inquiry":"Known device — not detected live");
+        if(!Objects.equals(previousTarget,target)){targetWasFresh=false;previousTarget=target;}
+        if(running&&targetWasFresh&&!fresh){Toast.makeText(this,"Target signal lost",Toast.LENGTH_SHORT).show();if(audio&&tones!=null)tones.startTone(ToneGenerator.TONE_PROP_NACK,160);}
+        targetWasFresh=fresh;
+        hunterStats.setText(stats(d)+"\nCalibration "+ref+" dBm @ 1 m · n="+exponent);
+        markerText.setText(marks.isEmpty()?"No search spots marked.":TextUtils.join("\n",marks));
         soundBtn.setText(audio?"Sound on":"Sound off");ignoreBtn.setText(ignored.contains(d.address)?"Unignore":"Ignore");graph.invalidate();
     }
     private void showDetails(Device d){
-        String info="Name: "+d.label()+"\nAddress: "+d.address+"\nProtocol: "+d.protocol()+"\nType: "+d.deviceType+"\nPaired: "+d.paired+"\nLast seen: "+age(d.lastSeen)+"\nFirst seen: "+age(d.firstSeen)+"\nSamples: "+d.samples+"\nRaw RSSI: "+(d.lastSeen==0?"—":d.rssi+" dBm")+"\nPeak: "+(d.peak==-128?"—":d.peak+" dBm")+"\nEstimated distance: "+distance(d)+"\nAdvertised TX power: "+(d.tx==Integer.MIN_VALUE?"—":d.tx+" dBm")+"\n\nManufacturer data:\n"+(d.manufacturer.isEmpty()?"Not advertised":d.manufacturer)+"\n\nService UUIDs / data:\n"+(d.service.isEmpty()?"Not advertised":d.service)+"\n\nRaw advertising packet:\n"+(d.raw.isEmpty()?"Not available":d.raw)+"\n\nBluetooth addresses can be randomized. Type is inferred only from the Bluetooth class. Distance assumes -59 dBm at 1 metre; objects and orientation can distort the estimate.";
-        new AlertDialog.Builder(this).setTitle(d.label()).setMessage(info).setPositiveButton("Lock target",(x,w)->{target=d.address;update();}).setNeutralButton(ignored.contains(d.address)?"Unignore":"Ignore",(x,w)->{toggleIgnore(d);if(d.address.equals(target)&&ignored.contains(d.address)&&!showIgnored){target=null;audio=false;}update();}).setNegativeButton("Close",null).show();
+        String info="Advertised name: "+(d.name.isEmpty()?"Unknown":d.name)+"\nAddress: "+d.address+"\nProtocol: "+d.protocol()+"\nType: "+d.deviceType+"\nPaired: "+d.paired+"\nManufacturer: "+(d.company.isEmpty()?"Unknown":d.company)+"\nLast seen: "+age(d.lastDetected)+"\nFirst seen: "+age(d.firstSeen)+"\n"+stats(d)+"\nDistance: "+distance(d)+"\nTX power: "+(d.tx==Integer.MIN_VALUE?"—":d.tx+" dBm")+"\nAdvertising: "+d.advertising+"\nObserved packet gap: "+(Double.isNaN(d.intervalMs)?"—":String.format(Locale.UK,"%.0f ms",d.intervalMs))+"\nBattery: "+(d.battery==null?"Unknown":d.battery+"% ("+d.batterySource+")")+"\n\nManufacturer data:\n"+(d.manufacturer.isEmpty()?"Not advertised":d.manufacturer)+"\n\nService UUIDs / data:\n"+(d.service.isEmpty()?"Not advertised":d.service)+"\n\nRaw advertising packet:\n"+(d.raw.isEmpty()?"Not available":d.raw)+"\n\nAddresses may rotate. Observed packet gap is not the transmitter's guaranteed interval.";
+        LinearLayout box=column();box.setPadding(dp(18),dp(8),dp(18),dp(8));
+        ScrollView scroll=new ScrollView(this);TextView display=text(info,14,TEXT,false);display.setTextIsSelectable(true);scroll.addView(display);box.addView(scroll,new LinearLayout.LayoutParams(-1,dp(280)));
+        LinearLayout actions=row();Button lock=button("Track",true),rename=button("Label",false),ignore=button(ignored.contains(d.address)?"Restore":"Ignore",false);weight(actions,lock);weight(actions,rename);weight(actions,ignore);box.addView(actions);
+        LinearLayout more=row();Button w=button(watch.contains(d.address)?"Unwatch":"Watch",false),battery=button("Read battery",false);weight(more,w);weight(more,battery);box.addView(more);
+        battery.setEnabled(d.ble&&d.paired);
+        AlertDialog dlg=new AlertDialog.Builder(this).setTitle(d.label()).setView(box).setNegativeButton("Close",null).create();
+        lock.setOnClickListener(v->{dlg.dismiss();target=d.address;switchTab(2);update();});
+        rename.setOnClickListener(v->{dlg.dismiss();rename(d);});
+        ignore.setOnClickListener(v->{toggleIgnore(d);if(d.address.equals(target)&&ignored.contains(d.address)&&!showIgnored){target=null;audio=false;}dlg.dismiss();update();});
+        w.setOnClickListener(v->{if(!watch.add(d.address))watch.remove(d.address);persistSet("watch",watch);dlg.dismiss();update();});
+        battery.setOnClickListener(v->{dlg.dismiss();readBattery(d);});dlg.show();
     }
+    private void switchTab(int i){
+        if(activeTab==3&&i!=3&&labInput!=null){labInput.setText("");labOutput.setText("");}activeTab=i;labPane.setVisibility(i==3?View.VISIBLE:View.GONE);btPane.setVisibility(i==0?View.VISIBLE:View.GONE);networkPane.setVisibility(i==1?View.VISIBLE:View.GONE);hunterPane.setVisibility(i==2?View.VISIBLE:View.GONE);
+        for(int j=0;j<tabButtons.length;j++){tabButtons[j].setBackgroundTintList(android.content.res.ColorStateList.valueOf(j==i?GREEN:PANEL));tabButtons[j].setTextColor(j==i?BG:TEXT);}
+        if(i==1)renderNetwork();if(i==2)updateTarget();
+    }
+    private void buildLab(){
+        ScrollView scroll=new ScrollView(this);LinearLayout box=column();scroll.addView(box);labPane.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        box.addView(text("Offline lab",22,TEXT,true));box.addView(text("Generate hashes from sample data and assess test passwords. Nothing is saved, sent or tested against real accounts.",14,MUTED,false));gap(box,12);
+        labInput=new EditText(this);labInput.setTextColor(TEXT);labInput.setHintTextColor(MUTED);labInput.setBackground(bg(PANEL,10));labInput.setPadding(dp(12),dp(12),dp(12),dp(12));labInput.setHint("Enter non-sensitive lab sample");labInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);labInput.setSingleLine(true);labInput.setSaveEnabled(false);labInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4096)});if(Build.VERSION.SDK_INT>=26)labInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);box.addView(labInput);
+        LinearLayout buttons=row();Button hash=button("Hash sample",true),check=button("Assess strength",false);weight(buttons,hash);weight(buttons,check);box.addView(buttons);
+        labOutput=text("",15,GREEN,false);labOutput.setTextIsSelectable(true);labOutput.setTypeface(Typeface.MONOSPACE);box.addView(labOutput);gap(box,8);
+        Button clear=button("Clear lab input",false);box.addView(clear);clear.setOnClickListener(v->{labInput.setText("");labOutput.setText("");});
+        hash.setOnClickListener(v->{String input=labInput.getText().toString();if(input.length()>100000){labOutput.setText("Sample too large");return;}labOutput.setText("SHA-256\n"+LabTools.digest("SHA-256",input)+"\n\nSHA-512\n"+LabTools.digest("SHA-512",input)+"\n\nHashes illustrate integrity; do not use unsalted general hashes for password storage.");});
+        check.setOnClickListener(v->{labOutput.setText(LabTools.assess(labInput.getText().toString()));});
+        gap(box,16);box.addView(text("Assessment notes",17,TEXT,true));box.addView(text("This is a simple length/pattern heuristic, not a measured cracking time or guarantee. Use a deliberately invented test password, not a real credential. Lab input clears on tab change and app backgrounding.",14,MUTED,false));
+    }
+    private void buildNetwork(){
+        networkPane.addView(text("Network inventory",22,TEXT,true));
+        lanSummary=text("",14,MUTED,false);networkPane.addView(lanSummary);gap(networkPane,10);
+        LinearLayout actions=row();networkScan=button("Discover services",true);networkStop=button("Stop",false);weight(actions,networkScan);weight(actions,networkStop);networkPane.addView(actions);
+        networkScan.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Discover local Wi-Fi services?").setMessage("Only use on a network you own or have permission to assess. This queries DNS-SD advertisements; it does not scan ports, inspect traffic or connect to services.").setPositiveButton("Authorized · discover",(d,w)->lan.start()).setNegativeButton("Cancel",null).show());
+        networkStop.setOnClickListener(v->lan.stop());
+        lanStatus=text("",14,AMBER,true);networkPane.addView(lanStatus);gap(networkPane,8);
+        ScrollView scroll=new ScrollView(this);lanRows=column();scroll.addView(lanRows);networkPane.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        networkPane.addView(text("Only advertised services are shown; quiet hosts may not appear. IP addresses cannot be matched reliably to Bluetooth devices.",13,MUTED,false));renderNetwork();
+    }
+    private void renderNetwork(){
+        if(lanRows==null)return;lanSummary.setText(lan.summary());lanStatus.setText(lan.status());networkScan.setEnabled(!lan.running());networkStop.setEnabled(lan.running());lanRows.removeAllViews();
+        List<LanDiscovery.Entry> entries=lan.entries();if(entries.isEmpty()){lanRows.addView(text("No advertised services yet. Start discovery on an authorized Wi-Fi network.",16,MUTED,false));return;}
+        Collections.sort(entries,(a,b)->a.address.compareTo(b.address));
+        for(LanDiscovery.Entry e:entries){
+            LinearLayout card=column();card.setBackground(bg(PANEL,12));card.setPadding(dp(13),dp(12),dp(13),dp(12));
+            card.addView(text(sanitize(e.name),17,TEXT,true));card.addView(text(e.address,17,GREEN,true));card.addView(text(sanitize(e.type)+" · advertised port "+e.port+(e.available?"":" · lost during discovery"),13,MUTED,false));
+            card.setOnClickListener(v->new AlertDialog.Builder(this).setTitle(sanitize(e.name)).setMessage("IP: "+e.address+"\nAdvertised service: "+e.type+"\nAdvertised port: "+e.port+"\nResolved: "+new java.util.Date(e.seen)+"\n\nThis is advertised DNS-SD data, not proof that a service is open or a device is reachable.").setPositiveButton("Close",null).show());
+            lanRows.addView(card);gap(lanRows,7);
+        }
+    }
+    private static String companyName(int id){
+        String n;
+        switch(id){case 0x0000:n="Ericsson";break;case 0x0001:n="Nokia";break;case 0x0002:n="Intel";break;case 0x0006:n="Microsoft";break;case 0x0008:n="Motorola";break;case 0x000a:n="Qualcomm";break;case 0x000d:n="Texas Instruments";break;case 0x000f:n="Broadcom";break;case 0x004c:n="Apple";break;case 0x0059:n="Nordic Semiconductor";break;case 0x0075:n="Samsung";break;case 0x00e0:n="Google";break;default:n="Unknown company";}
+        return n+String.format(Locale.US," (0x%04X)",id);
+    }
+    private static String phy(int code){switch(code){case 0:return "—";case 1:return "1M";case 2:return "2M";case 3:return "Coded";default:return "Unknown";}}
+    private static String stats(Device d){
+        if(d.samples==0)return "No RSSI samples";
+        double mean=d.sum/d.samples,sd=Math.sqrt(Math.max(0,d.sumSq/d.samples-mean*mean));
+        return String.format(Locale.UK,"Raw %d · min %d · peak %d dBm\nAvg %.1f · SD %.1f dB · %d samples",d.rssi,d.min,d.peak,mean,sd,d.samples);
+    }
+    private void persistSet(String key,Set<String> values){getPreferences(MODE_PRIVATE).edit().putStringSet(key,new HashSet<>(values)).apply();}
+    private void remember(Device d){
+        if(d.lastDetected>0&&known.size()<5000&&known.add(d.address))persistSet("known",known);
+    }
+    private void checkWatch(){
+        if(!running){watchPresent.clear();return;}
+        long now=SystemClock.elapsedRealtime();
+        for(String a:watch){Device d=devices.get(a);boolean fresh=d!=null&&d.fresh(now);if(fresh&&watchPresent.add(a))Toast.makeText(this,"Watchlist detected: "+d.label(),Toast.LENGTH_SHORT).show();if(!fresh)watchPresent.remove(a);}
+    }
+    private void rename(Device d){
+        EditText input=new EditText(this);input.setSingleLine(true);input.setText(d.nickname);input.setHint("Local nickname");
+        new AlertDialog.Builder(this).setTitle("Label "+d.label()).setView(input).setPositiveButton("Save",(x,w)->{d.nickname=sanitize(input.getText().toString());getPreferences(MODE_PRIVATE).edit().putString("label:"+d.address,d.nickname).apply();update();}).setNegativeButton("Cancel",null).show();
+    }
+    private void watchDialog(){
+        if(watch.isEmpty()){new AlertDialog.Builder(this).setTitle("Watchlist").setMessage("Long-press a Bluetooth device and tap Watch. Alerts appear while scanning in the foreground.").setPositiveButton("Close",null).show();return;}
+        ArrayList<String> ids=new ArrayList<>(watch);String[] names=new String[ids.size()];for(int i=0;i<ids.size();i++){Device d=devices.get(ids.get(i));names[i]=(d==null?ids.get(i):d.label()+" · "+d.address);}
+        new AlertDialog.Builder(this).setTitle("Watchlist · select to remove").setItems(names,(dlg,i)->{watch.remove(ids.get(i));watchPresent.remove(ids.get(i));persistSet("watch",watch);update();}).setNegativeButton("Close",null).show();
+    }
+    private void markSpot(){
+        Device d=devices.get(target);if(d==null||!d.fresh(SystemClock.elapsedRealtime())){Toast.makeText(this,"A fresh target signal is required",Toast.LENGTH_SHORT).show();return;}
+        EditText input=new EditText(this);input.setSingleLine(true);input.setText("Spot "+(marks.size()+1));
+        new AlertDialog.Builder(this).setTitle("Mark current position").setView(input).setPositiveButton("Save",(x,w)->{if(d.fresh(SystemClock.elapsedRealtime())){if(marks.size()>=100)marks.remove(0);marks.add(sanitize(input.getText().toString())+" · "+d.label()+" · "+Math.round(d.smooth)+" dBm · "+distance(d));updateTarget();}}).setNegativeButton("Cancel",null).show();
+    }
+    private void calibrate(){
+        LinearLayout box=column();box.setPadding(dp(18),0,dp(18),0);box.addView(text("RSSI measured at 1 metre (dBm)",14,MUTED,false));EditText r=new EditText(this);r.setInputType(8194|4096);r.setText(String.valueOf(ref));box.addView(r);box.addView(text("Path-loss exponent (1–6)",14,MUTED,false));EditText e=new EditText(this);e.setInputType(8194);e.setText(String.valueOf(exponent));box.addView(e);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Distance calibration").setView(box).setPositiveButton("Save",null).setNeutralButton("Defaults",(x,w)->{ref=-59;exponent=2.5;saveCalibration();}).setNegativeButton("Cancel",null).create();
+        dialog.setOnShowListener(x->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{try{double rv=Double.parseDouble(r.getText().toString()),ev=Double.parseDouble(e.getText().toString());if(!(rv>=-95&&rv<=-20&&ev>=1&&ev<=6))throw new IllegalArgumentException();ref=rv;exponent=ev;saveCalibration();dialog.dismiss();}catch(RuntimeException ex){r.setError("Use -95 to -20 dBm and exponent 1–6");}}));dialog.show();
+    }
+    private void saveCalibration(){getPreferences(MODE_PRIVATE).edit().putFloat("ref",(float)ref).putFloat("exponent",(float)exponent).apply();update();}
+    private void readBattery(Device d){
+        if(!d.paired||!d.ble||!permitted()){Toast.makeText(this,"Only already-paired BLE devices can be read here.",Toast.LENGTH_SHORT).show();return;}
+        new AlertDialog.Builder(this).setTitle("Read battery from "+d.label()+"?").setMessage("Confirm it is your device or an authorized lab device. Scanning will stop temporarily. This opens a short read-only GATT connection to the standard Battery Level characteristic; it does not pair or write data.").setPositiveButton("Read",(x,w)->{
+            if(running)stop();try{reader.start(this,bluetooth.getRemoteDevice(d.address),(msg,value)->{if(value!=null){d.battery=value;d.batterySource="Standard GATT read";}Toast.makeText(this,msg,Toast.LENGTH_LONG).show();update();showDetails(d);});}catch(RuntimeException ex){Toast.makeText(this,"Device unavailable",Toast.LENGTH_SHORT).show();}
+        }).setNegativeButton("Cancel",null).show();
+    }
+    private JSONObject snapshot(){
+        JSONObject root=new JSONObject();JSONArray bt=new JSONArray(),network=new JSONArray(),spots=new JSONArray();
+        try{
+            root.put("capturedAt",new java.util.Date().toString());root.put("referenceDbm",ref);root.put("pathLoss",exponent);
+            for(Device d:devices.values()){JSONObject o=new JSONObject();o.put("label",d.label());o.put("advertisedName",d.name);o.put("address",d.address);o.put("protocol",d.protocol());o.put("paired",d.paired);o.put("type",d.deviceType);o.put("company",d.company);o.put("advertising",d.advertising);o.put("txPower",d.tx==Integer.MIN_VALUE?JSONObject.NULL:d.tx);o.put("batteryPercent",d.battery==null?JSONObject.NULL:d.battery);o.put("samples",d.samples);o.put("lastSeen",age(d.lastDetected));o.put("fresh",d.fresh(SystemClock.elapsedRealtime()));o.put("rawRssi",d.samples==0?JSONObject.NULL:d.rssi);o.put("smoothedRssi",d.samples==0?JSONObject.NULL:d.smooth);o.put("minimumRssi",d.samples==0?JSONObject.NULL:d.min);o.put("peakRssi",d.samples==0?JSONObject.NULL:d.peak);o.put("meanRssi",d.samples==0?JSONObject.NULL:d.sum/d.samples);o.put("packetGapMs",Double.isNaN(d.intervalMs)?JSONObject.NULL:d.intervalMs);o.put("estimate",distance(d));o.put("manufacturerData",d.manufacturer);o.put("serviceData",d.service);o.put("rawPacket",d.raw);o.put("watched",watch.contains(d.address));o.put("ignored",ignored.contains(d.address));bt.put(o);}
+            for(LanDiscovery.Entry e:lan.entries()){JSONObject o=new JSONObject();o.put("name",e.name);o.put("ip",e.address);o.put("service",e.type);o.put("advertisedPort",e.port);o.put("resolvedAt",new java.util.Date(e.seen).toString());network.put(o);}
+            for(String m:marks)spots.put(m);root.put("bluetooth",bt);root.put("network",network);root.put("searchSpots",spots);
+        }catch(JSONException ignored){}return root;
+    }
+    private static String csv(String v){
+        if(v==null)v="";
+        String trimmed=v.trim();
+        if(!trimmed.isEmpty()&&"=+@-".indexOf(trimmed.charAt(0))>=0&&!trimmed.matches("-?\\d+(\\.\\d+)?"))v="'"+v;
+        if(v.startsWith("\t")||v.startsWith("\r")||v.startsWith("\n"))v="'"+v;
+        return "\""+v.replace("\"","\"\"")+"\"";
+    }
+    private String csvReport(JSONObject root){
+        StringBuilder s=new StringBuilder("kind,name,address_or_ip,protocol_or_service,signal_dbm,distance,advertised_port,company\r\n");
+        JSONArray bt=root.optJSONArray("bluetooth"),network=root.optJSONArray("network");
+        for(int i=0;bt!=null&&i<bt.length();i++){JSONObject o=bt.optJSONObject(i);s.append(TextUtils.join(",",new String[]{csv("Bluetooth"),csv(o.optString("label")),csv(o.optString("address")),csv(o.optString("protocol")),csv(o.optString("smoothedRssi","")),csv(o.optString("estimate")),csv(""),csv(o.optString("company"))})).append("\r\n");}
+        for(int i=0;network!=null&&i<network.length();i++){JSONObject o=network.optJSONObject(i);s.append(TextUtils.join(",",new String[]{csv("Network"),csv(o.optString("name")),csv(o.optString("ip")),csv(o.optString("service")),csv(""),csv(""),csv(o.optString("advertisedPort")),csv("")})).append("\r\n");}
+        return s.toString();
+    }
+    private void exportDialog(){
+        final JSONObject report=snapshot();new AlertDialog.Builder(this).setTitle("Session report").setItems(new String[]{"Save snapshot to history","Export JSON","Export CSV"},(d,i)->{if(i==0)saveHistory(report);else exportReport(report,i==2);}).setNegativeButton("Cancel",null).show();
+    }
+    private void saveHistory(JSONObject report){
+        String value=report.toString();if(value.length()>1000000){Toast.makeText(this,"Snapshot too large for local history; export JSON instead.",Toast.LENGTH_LONG).show();return;}
+        capturedHistory.add(0,value);while(capturedHistory.size()>10)capturedHistory.remove(capturedHistory.size()-1);
+        JSONArray a=new JSONArray(capturedHistory);getPreferences(MODE_PRIVATE).edit().putString("history",a.toString()).apply();Toast.makeText(this,"Snapshot saved locally",Toast.LENGTH_SHORT).show();
+    }
+    private void historyDialog(){
+        if(capturedHistory.isEmpty()){new AlertDialog.Builder(this).setTitle("Session history").setMessage("Use Export → Save snapshot to history. Up to ten reports are kept locally.").setPositiveButton("Close",null).show();return;}
+        String[] names=new String[capturedHistory.size()];for(int i=0;i<names.length;i++){try{JSONObject o=new JSONObject(capturedHistory.get(i));names[i]=o.optString("capturedAt")+" · "+o.optJSONArray("bluetooth").length()+" BT";}catch(Exception ex){names[i]="Saved report";}}
+        new AlertDialog.Builder(this).setTitle("Session history").setItems(names,(d,i)->{try{JSONObject report=new JSONObject(capturedHistory.get(i));new AlertDialog.Builder(this).setTitle(names[i]).setItems(new String[]{"Review report","Export JSON","Export CSV","Delete snapshot"},(x,j)->{if(j==0){new AlertDialog.Builder(this).setTitle("Saved inventory").setMessage(report.toString()).setPositiveButton("Close",null).show();}else if(j==1||j==2)exportReport(report,j==2);else{capturedHistory.remove(i);getPreferences(MODE_PRIVATE).edit().putString("history",new JSONArray(capturedHistory).toString()).apply();}}).setNegativeButton("Close",null).show();}catch(Exception ignored){}}).setNegativeButton("Close",null).show();
+    }
+    private void exportReport(JSONObject report,boolean asCsv){
+        exportData=asCsv?csvReport(report):report.toString();Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType(asCsv?"text/csv":"application/json");i.putExtra(Intent.EXTRA_TITLE,"signalhunt-"+System.currentTimeMillis()+(asCsv?".csv":".json"));startActivityForResult(i,EXPORT_REQUEST);
+    }
+    private void writeExport(int result,Intent data){
+        String payload=exportData;exportData=null;if(result!=RESULT_OK||data==null||data.getData()==null||payload==null)return;
+        try(OutputStream out=getContentResolver().openOutputStream(data.getData(),"w")){if(out==null)throw new IOException("No destination");out.write(payload.getBytes(StandardCharsets.UTF_8));Toast.makeText(this,"Report exported",Toast.LENGTH_SHORT).show();}catch(IOException|SecurityException e){Toast.makeText(this,"Could not save report",Toast.LENGTH_LONG).show();}
+    }
+
     private class DeviceAdapter extends BaseAdapter {
         @Override public int getCount(){return visible.size();}
         @Override public Object getItem(int p){return visible.get(p);}
@@ -244,8 +440,8 @@ public class MainActivity extends Activity {
         @Override public View getView(int p,View old,android.view.ViewGroup parent){
             Device d=visible.get(p);LinearLayout card=row();card.setPadding(dp(12),dp(9),dp(12),dp(9));card.setBackground(bg(d.address.equals(target)?0xff1a392c:PANEL,10));
             LinearLayout left=column();TextView name=text(d.label(),16,TEXT,true);name.setMaxLines(2);left.addView(name);
-            left.addView(text(d.deviceType+" · "+d.protocol()+(d.paired?" · Paired":"")+(ignored.contains(d.address)?" · Ignored":""),12,MUTED,false));
-            left.addView(text(d.address+" · "+age(d.lastDetected),12,MUTED,false));weight(card,left);
+            left.addView(text(d.deviceType+" · "+d.protocol()+(d.paired?" · Paired":"")+(watch.contains(d.address)?" · WATCH":"")+(d.isNew&&d.lastDetected>0?" · NEW":"")+(ignored.contains(d.address)?" · Ignored":""),12,MUTED,false));
+            left.addView(text(d.address+" · "+age(d.lastDetected),12,MUTED,false));if(!d.company.isEmpty())left.addView(text(d.company,12,MUTED,false));weight(card,left);
             LinearLayout right=column();right.setGravity(Gravity.END);boolean f=d.fresh(SystemClock.elapsedRealtime());
             TextView rssi=text(f?Math.round(d.smooth)+" dBm":"—",18,f?GREEN:MUTED,true);rssi.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);right.addView(rssi);
             right.addView(text(f?distance(d):d.lastSeen>0?"Stale":d.lastDetected>0?"No RSSI":"Known only",14,f?TEXT:MUTED,false));card.addView(right);return card;
@@ -259,6 +455,6 @@ public class MainActivity extends Activity {
     }
     private final Runnable beep=new Runnable(){public void run(){Device d=devices.get(target);long now=SystemClock.elapsedRealtime();if(running&&audio&&tones!=null&&d!=null&&d.fresh(now)){long wait=(long)Math.max(150,Math.min(1500,1300-(d.smooth+100)*17));if(now-lastTone>=wait){tones.startTone(ToneGenerator.TONE_PROP_BEEP,70);lastTone=now;}}main.postDelayed(this,100);}};
     @Override protected void onStart(){super.onStart();main.removeCallbacks(beep);main.post(beep);}
-    @Override protected void onStop(){if(running)stop();main.removeCallbacks(beep);super.onStop();}
-    @Override protected void onDestroy(){if(running)stop();main.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(tones!=null)tones.release();super.onDestroy();}
+    @Override protected void onStop(){if(running)stop();if(lan!=null&&lan.running())lan.stop();if(reader!=null)reader.cancel();if(labInput!=null){labInput.setText("");labOutput.setText("");}main.removeCallbacks(beep);super.onStop();}
+    @Override protected void onDestroy(){if(running)stop();if(lan!=null&&lan.running())lan.stop();if(reader!=null)reader.cancel();main.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(tones!=null)tones.release();super.onDestroy();}
 }
