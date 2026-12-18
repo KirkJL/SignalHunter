@@ -1,4 +1,4 @@
-name: Build SignalHunt V4 APK
+name: Build SignalHunt V5 APK - Automatic Sources
 
 on:
   workflow_dispatch:
@@ -20,20 +20,36 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p app/src/main/java/com/signalhunt/locator
-          mkdir -p app/src/main/res/drawable-nodpi
+          destination=app/src/main/java/com/signalhunt/locator
 
-          for file in MainActivity.java Assessment.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java PacketReader.java GattExplorer.java AndroidManifest.xml signalhunt_icon.png; do
-            if [ ! -f "$file" ]; then
-              echo "::error::Missing repository file: $file"
+          mkdir -p "$destination"
+          mkdir -p app/src/main/res/drawable-nodpi
+          mkdir -p tests
+
+          shopt -s nullglob
+
+          for source in ./*.java; do
+            case "$source" in
+              *Test.java)
+                cp -- "$source" tests/
+                ;;
+              *)
+                cp -- "$source" "$destination/"
+                ;;
+            esac
+          done
+
+          for required in MainActivity Assessment SuiteTools SignalMath LanDiscovery BleReader LabTools PacketReader GattExplorer; do
+            if [ ! -f "$destination/$required.java" ]; then
+              echo "::error::Missing $required.java"
               exit 1
             fi
           done
 
-          cp MainActivity.java Assessment.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java PacketReader.java GattExplorer.java app/src/main/java/com/signalhunt/locator/
-
           cp AndroidManifest.xml app/src/main/
           cp signalhunt_icon.png app/src/main/res/drawable-nodpi/
+
+          ls -la "$destination"
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -72,11 +88,11 @@ jobs:
               compileSdk 35
 
               defaultConfig {
-                  applicationId 'com.signalhunt.locator.v4'
+                  applicationId 'com.signalhunt.locator.v5'
                   minSdk 23
                   targetSdk 34
-                  versionCode 4
-                  versionName '4.0'
+                  versionCode 5
+                  versionName '5.0'
               }
 
               compileOptions {
@@ -85,8 +101,6 @@ jobs:
               }
           }
           EOF
-
-          ls -la app/src/main/java/com/signalhunt/locator/
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -97,7 +111,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android SDK
+      - name: Install Android packages
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Setup Gradle
@@ -105,12 +119,25 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Run Java tests
+        shell: bash
+        run: |
+          mkdir -p /tmp/signalhunt-tests
+
+          javac -d /tmp/signalhunt-tests \
+            app/src/main/java/com/signalhunt/locator/{SignalMath,LabTools,PacketReader,SuiteTools}.java \
+            tests/{SignalMathTest,LabToolsTest,PacketReaderTest,SuiteToolsTest}.java
+
+          for test in SignalMathTest LabToolsTest PacketReaderTest SuiteToolsTest; do
+            java -cp /tmp/signalhunt-tests "$test"
+          done
+
       - name: Build APK
         run: gradle --no-daemon :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SignalHunt-V4-APK
+          name: SignalHunt-V5-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
