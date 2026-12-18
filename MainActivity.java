@@ -34,7 +34,12 @@ public class MainActivity extends Activity {
     private final Set<String> watch=new HashSet<>(), watchPresent=new HashSet<>(), known=new HashSet<>();
     private final List<String> marks=new ArrayList<>();
     private final Map<String,String> labels=new HashMap<>();
-    private LinearLayout btPane,hunterPane,networkPane,lanRows,labPane,packetPane,assessmentPane;
+    private LinearLayout btPane,hunterPane,networkPane,lanRows,labPane,packetPane,assessmentPane,dashboardPane,toolsPane;
+    private TextView dashboardStats,toolsOutput;
+    private EditText toolsInput;
+    private SuiteTools.Stats baseline;
+    private boolean fileBusy=false; private String expectedFileHash="";
+    private static final int HASH_FILE=51,CERT_FILE=52;
     private TextView assessmentOutput; private boolean assessmentBusy=false;
     private static final int IMPORT_MANIFEST=41, IMPORT_APK=42;
     private final List<PacketReader.Packet> packets=new ArrayList<>();
@@ -130,17 +135,19 @@ public class MainActivity extends Activity {
     private void buildUi(){
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout root=column();root.setBackgroundColor(BG);root.setPadding(dp(16),dp(10),dp(16),dp(8));setContentView(root);
-        LinearLayout header=row();LinearLayout title=column();title.addView(text("SignalHunt",27,GREEN,true));title.addView(text("WIRELESS ASSESSMENT  /  V4",12,MUTED,true));weight(header,title);
+        LinearLayout header=row();LinearLayout title=column();title.addView(text("SignalHunt",27,GREEN,true));title.addView(text("SECURITY WORKSTATION  /  V5",12,MUTED,true));weight(header,title);
         countdown=text("",17,AMBER,true);countdown.setTypeface(Typeface.MONOSPACE);header.addView(countdown);countdown.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Restart 17-hour search timer?").setPositiveButton("Reset",(d,w)->{deadline=System.currentTimeMillis()+17*3600000L;getPreferences(MODE_PRIVATE).edit().putLong("deadline",deadline).apply();}).setNegativeButton("Cancel",null).show());root.addView(header);
         gap(root,8);
-        LinearLayout nav=row();tabButtons=new Button[]{button("BLE",true),button("Network",false),button("Hunter",false),button("Lab",false),button("Packets",false),button("Audit",false)};
-        for(int i=0;i<tabButtons.length;i++){final int t=i;nav.addView(tabButtons[i],new LinearLayout.LayoutParams(dp(90),-2));tabButtons[i].setOnClickListener(v->switchTab(t));}HorizontalScrollView navScroll=new HorizontalScrollView(this);navScroll.setHorizontalScrollBarEnabled(true);navScroll.addView(nav);root.addView(navScroll);gap(root,8);
+        LinearLayout nav=row();tabButtons=new Button[]{button("BLE",true),button("Network",false),button("Hunter",false),button("Lab",false),button("Packets",false),button("Audit",false),button("Home",false),button("Tools",false)};
+        for(int i:new int[]{6,0,1,2,4,5,3,7}){final int t=i;nav.addView(tabButtons[i],new LinearLayout.LayoutParams(dp(90),-2));tabButtons[i].setOnClickListener(v->switchTab(t));}HorizontalScrollView navScroll=new HorizontalScrollView(this);navScroll.setHorizontalScrollBarEnabled(true);navScroll.addView(nav);root.addView(navScroll);gap(root,8);
         btPane=column();root.addView(btPane,new LinearLayout.LayoutParams(-1,0,1));
         networkPane=column();root.addView(networkPane,new LinearLayout.LayoutParams(-1,0,1));
         hunterPane=column();root.addView(hunterPane,new LinearLayout.LayoutParams(-1,0,1));
         labPane=column();root.addView(labPane,new LinearLayout.LayoutParams(-1,0,1));
         packetPane=column();root.addView(packetPane,new LinearLayout.LayoutParams(-1,0,1));
         assessmentPane=column();root.addView(assessmentPane,new LinearLayout.LayoutParams(-1,0,1));
+        dashboardPane=column();root.addView(dashboardPane,new LinearLayout.LayoutParams(-1,0,1));
+        toolsPane=column();root.addView(toolsPane,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout actions=row();scanBtn=button("Start scan",true);stopBtn=button("Stop",false);weight(actions,scanBtn);weight(actions,stopBtn);btPane.addView(actions);
         scanBtn.setOnClickListener(v->begin());stopBtn.setOnClickListener(v->stop());
         status=text("Ready · scan for BLE advertisements and Classic discoverable devices.",13,MUTED,false);btPane.addView(status);gap(btPane,8);
@@ -172,7 +179,7 @@ public class MainActivity extends Activity {
         weight(toolsBar,export);weight(toolsBar,history);weight(toolsBar,watchBtn);Button privacy=button("Redact ON",false);weight(toolsBar,privacy);root.addView(toolsBar);
         privacy.setOnClickListener(v->{redact=!redact;privacy.setText(redact?"Redact ON":"Redact OFF");Toast.makeText(this,redact?"Export identifiers masked; local device, network and packet details remain visible":"Reports may contain device identifiers",Toast.LENGTH_LONG).show();renderPackets();renderNetwork();});
         export.setOnClickListener(v->exportDialog());history.setOnClickListener(v->historyDialog());watchBtn.setOnClickListener(v->watchDialog());
-        buildNetwork();buildLab();buildPacketPane();buildAssessment();switchTab(0);
+        buildNetwork();buildLab();buildPacketPane();buildAssessment();buildDashboard();buildTools();switchTab(6);
     }
     private String[] needed(){return Build.VERSION.SDK_INT>=31?new String[]{Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT,Manifest.permission.ACCESS_COARSE_LOCATION,Manifest.permission.ACCESS_FINE_LOCATION}:new String[]{Manifest.permission.ACCESS_FINE_LOCATION};}
     private boolean permitted(){for(String p:needed())if(checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED)return false;return true;}
@@ -189,7 +196,7 @@ public class MainActivity extends Activity {
         }catch(SecurityException e){setIdle("Bluetooth permission denied. Allow Nearby devices and precise Location.");}
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){super.onRequestPermissionsResult(request,permissions,grants);if(request==WIFI_PERMISSION){if(checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED)showWifi();return;}if(request==PERMISSIONS){if(permitted())begin();else setIdle("Allow Nearby devices and precise Location in Settings > Apps > SignalHunt > Permissions, then scan.");}}
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==ENABLE_BT){if(result==RESULT_OK)begin();else setIdle("Bluetooth was not enabled.");}else if(request==EXPORT_REQUEST)writeExport(result,data);else if(request==IMPORT_CAPTURE&&result==RESULT_OK)importCapture(data);else if((request==IMPORT_MANIFEST||request==IMPORT_APK)&&result==RESULT_OK)runAssessment(data,request==IMPORT_APK);}
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==ENABLE_BT){if(result==RESULT_OK)begin();else setIdle("Bluetooth was not enabled.");}else if(request==EXPORT_REQUEST)writeExport(result,data);else if(request==IMPORT_CAPTURE&&result==RESULT_OK)importCapture(data);else if((request==IMPORT_MANIFEST||request==IMPORT_APK)&&result==RESULT_OK)runAssessment(data,request==IMPORT_APK);else if((request==HASH_FILE||request==CERT_FILE)&&result==RESULT_OK)inspectSelectedFile(data,request==CERT_FILE);}
     private void startScanning(){
         if(running)return;if(reader!=null)reader.cancel();if(explorer!=null)explorer.cancel();running=true;generation++;int session=generation;
         bleState="Starting";classicState="Starting";addPaired();
@@ -280,7 +287,7 @@ public class MainActivity extends Activity {
         if(!running&&bluetooth==null)status.setText("No Bluetooth adapter available.");
         scanBtn.setEnabled(!running);stopBtn.setEnabled(running);scanBtn.setText(running?"Scanning…":"Start scan");
         long sec=Math.max(0,(deadline-System.currentTimeMillis()+999)/1000);
-        countdown.setText(String.format(Locale.UK,"%02d:%02d:%02d",sec/3600,(sec/60)%60,sec%60));updateList();updateTarget();checkWatch();if(lan!=null)lan.check();
+        countdown.setText(String.format(Locale.UK,"%02d:%02d:%02d",sec/3600,(sec/60)%60,sec%60));updateList();updateTarget();checkWatch();if(lan!=null)lan.check();if(activeTab==6)renderDashboard();
     }
     private void updateList(){
         if(listAdapter==null)return;
@@ -330,9 +337,43 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Device assessment").setMessage(report).setPositiveButton("GATT inventory",(x,w)->inspectGatt(d)).setNeutralButton("Battery read",(x,w)->readBattery(d)).setNegativeButton("Close",null).show();
     }
     private void switchTab(int i){
-        if(activeTab==3&&i!=3&&labInput!=null){labInput.setText("");labOutput.setText("");}activeTab=i;assessmentPane.setVisibility(i==5?View.VISIBLE:View.GONE);packetPane.setVisibility(i==4?View.VISIBLE:View.GONE);labPane.setVisibility(i==3?View.VISIBLE:View.GONE);btPane.setVisibility(i==0?View.VISIBLE:View.GONE);networkPane.setVisibility(i==1?View.VISIBLE:View.GONE);hunterPane.setVisibility(i==2?View.VISIBLE:View.GONE);
+        if(activeTab==3&&i!=3&&labInput!=null){labInput.setText("");labOutput.setText("");}if(activeTab==7&&i!=7&&!fileBusy&&toolsInput!=null){toolsInput.setText("");toolsOutput.setText("");}activeTab=i;dashboardPane.setVisibility(i==6?View.VISIBLE:View.GONE);toolsPane.setVisibility(i==7?View.VISIBLE:View.GONE);assessmentPane.setVisibility(i==5?View.VISIBLE:View.GONE);packetPane.setVisibility(i==4?View.VISIBLE:View.GONE);labPane.setVisibility(i==3?View.VISIBLE:View.GONE);btPane.setVisibility(i==0?View.VISIBLE:View.GONE);networkPane.setVisibility(i==1?View.VISIBLE:View.GONE);hunterPane.setVisibility(i==2?View.VISIBLE:View.GONE);
         for(int j=0;j<tabButtons.length;j++){tabButtons[j].setBackgroundTintList(android.content.res.ColorStateList.valueOf(j==i?GREEN:PANEL));tabButtons[j].setTextColor(j==i?BG:TEXT);}
-        if(i==1)renderNetwork();if(i==2)updateTarget();if(i==4)renderPackets();
+        if(i==1)renderNetwork();if(i==2)updateTarget();if(i==4)renderPackets();if(i==6)renderDashboard();
+    }
+    private void buildDashboard(){
+        ScrollView scroll=new ScrollView(this);LinearLayout box=column();scroll.addView(box);dashboardPane.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        box.addView(text("COMMAND CENTRE",23,GREEN,true));
+        box.addView(text("Local observations • authorized diagnostics • offline analysis",13,MUTED,false));gap(box,12);
+        dashboardStats=text("",17,TEXT,true);dashboardStats.setBackground(bg(PANEL,12));dashboardStats.setPadding(dp(14),dp(14),dp(14),dp(14));box.addView(dashboardStats);gap(box,12);
+        String[] names={"Find Bluetooth devices","Inspect known network services","Review packet captures","Audit an APK or manifest","File integrity & certificate tools","Offline networking & hash lab"};
+        int[] tabs={0,1,4,5,7,3};
+        for(int j=0;j<names.length;j++){final int t=tabs[j];Button b=button(names[j],j==0);box.addView(b);b.setOnClickListener(v->switchTab(t));}
+        gap(box,10);box.addView(text("Reports are redacted by default. Bluetooth-only devices may not have an IP; observed IPs do not identify a person's apps or accounts.",13,MUTED,false));
+    }
+    private void renderDashboard(){
+        if(dashboardStats==null)return;int live=0;long now=SystemClock.elapsedRealtime();for(Device d:devices.values())if(d.fresh(now))live++;
+        dashboardStats.setText("BLUETOOTH   "+live+" live / "+devices.size()+" seen\nNETWORK     "+lan.entries().size()+" advertised services\nPACKETS     "+packets.size()+" imported records\nSTATUS      "+(running?"Bluetooth scan active":"Ready")+"\nEXPORT      "+(redact?"Identifiers redacted":"Identifiers visible"));
+    }
+    private void buildTools(){
+        ScrollView scroll=new ScrollView(this);LinearLayout box=column();scroll.addView(box);toolsPane.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        box.addView(text("ANALYSIS TOOLS",22,GREEN,true));box.addView(text("Analyse local files, packet statistics and non-sensitive lab data. Nothing is uploaded.",13,MUTED,false));gap(box,8);
+        toolsInput=new EditText(this);toolsInput.setHint("Sample text or expected SHA-256");toolsInput.setTextColor(TEXT);toolsInput.setHintTextColor(MUTED);toolsInput.setSingleLine(true);toolsInput.setSaveEnabled(false);toolsInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);if(Build.VERSION.SDK_INT>=26)toolsInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);toolsInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4096)});box.addView(toolsInput);
+        Button enc=button("Text conversion",false),digest=button("SHA-256 file / verify",false),cert=button("Inspect X.509 certificate file",false),summary=button("Traffic statistics",true),save=button("Set packet baseline",false),compare=button("Compare with baseline",false),sample=button("Defensive scenario lab",false),clear=button("Clear tools",false);
+        for(Button b:new Button[]{enc,digest,cert,summary,save,compare,sample,clear})box.addView(b);
+        toolsOutput=text("",14,TEXT,false);toolsOutput.setTextIsSelectable(true);box.addView(toolsOutput);
+        enc.setOnClickListener(v->{if(fileBusy)return;String[] options={"Hex encode","Hex decode","Base64 encode","Base64 decode","URL encode","URL decode"};new AlertDialog.Builder(this).setTitle("Convert sample text").setItems(options,(d,i)->{try{String t=toolsInput.getText().toString(),out;switch(i){case 0:out=SuiteTools.hexEncode(t);break;case 1:out=SuiteTools.hexDecode(t);break;case 2:out=android.util.Base64.encodeToString(t.getBytes(StandardCharsets.UTF_8),android.util.Base64.NO_WRAP);break;case 3:out=SuiteTools.utf8(android.util.Base64.decode(t,android.util.Base64.DEFAULT));break;case 4:out=java.net.URLEncoder.encode(t,"UTF-8");break;default:out=java.net.URLDecoder.decode(t,"UTF-8");}toolsOutput.setText(out);}catch(Exception e){toolsOutput.setText("Invalid input: "+Assessment.clean(e.getMessage()));}}).show();});
+        digest.setOnClickListener(v->{if(!fileBusy){expectedFileHash=toolsInput.getText().toString().trim();openAssessment(HASH_FILE);}});
+        cert.setOnClickListener(v->{if(!fileBusy)openAssessment(CERT_FILE);});
+        summary.setOnClickListener(v->{if(!fileBusy)toolsOutput.setText(packets.isEmpty()?"Import an authorized packet capture in Packets first.":SuiteTools.stats(packets).display());});
+        save.setOnClickListener(v->{if(!fileBusy){if(packets.isEmpty())toolsOutput.setText("Import a baseline capture first.");else{baseline=SuiteTools.stats(packets);toolsOutput.setText("Baseline saved in memory: "+baseline.packets+" records. Import another capture to compare.");}}});
+        compare.setOnClickListener(v->{if(!fileBusy)toolsOutput.setText(baseline==null||packets.isEmpty()?"Set a baseline and import another capture first.":SuiteTools.compare(baseline,SuiteTools.stats(packets)));});
+        sample.setOnClickListener(v->{if(fileBusy)return;String[] scenarios={"Unexpected ARP changes","Certificate expiry","Exposed Android component"};String[] answers={"Check trusted router and DHCP logs, expected asset changes and switch security alerts. A change may be legitimate; confirm before isolating a host.","Review the certificate dates and renewal process. Check the actual service with an approved management tool and renew the certificate through its owner.","Inspect the supplied manifest for exported components, permission enforcement and intended public access. An exported component alone is not a vulnerability."};new AlertDialog.Builder(this).setTitle("Synthetic incident triage").setItems(scenarios,(d,i)->toolsOutput.setText("FICTIONAL LAB SCENARIO\n"+scenarios[i]+"\n\n"+answers[i]+"\n\nNo network traffic sent.")).show();});
+        clear.setOnClickListener(v->{if(!fileBusy){toolsInput.setText("");toolsOutput.setText("");baseline=null;expectedFileHash="";}});
+    }
+    private void inspectSelectedFile(Intent data,boolean certificate){
+        if(data==null||data.getData()==null||fileBusy)return;fileBusy=true;String expected=expectedFileHash;expectedFileHash="";toolsOutput.setText("Reading selected file locally…");android.net.Uri uri=data.getData();
+        new Thread(()->{String result;try(InputStream in=getContentResolver().openInputStream(uri)){if(in==null)throw new IOException("Cannot open selected file");result=certificate?SuiteTools.certificate(new ByteArrayInputStream(Assessment.readBounded(in,1024*1024))):SuiteTools.verify(SuiteTools.sha256(in),expected);}catch(Exception e){result="File review failed: "+Assessment.clean(e.getMessage());}final String report=result;main.post(()->{if(isFinishing()||isDestroyed())return;fileBusy=false;toolsOutput.setText(report);});},"signalhunt-file-review").start();
     }
     private void buildAssessment(){
         ScrollView scroll=new ScrollView(this);LinearLayout box=column();scroll.addView(box);assessmentPane.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -462,7 +503,7 @@ public class MainActivity extends Activity {
             root.put("schema","signalhunt-v3");root.put("redacted",redact);root.put("capturedAt",new java.util.Date().toString());root.put("referenceDbm",ref);root.put("pathLoss",exponent);
             for(Device d:devices.values()){JSONObject o=new JSONObject();o.put("label",mask(d.label()));o.put("advertisedName",mask(d.name));o.put("address",mask(d.address));o.put("protocol",d.protocol());o.put("paired",d.paired);o.put("type",d.deviceType);o.put("identificationClue",d.fingerprint);o.put("company",d.company);o.put("advertising",d.advertising);o.put("txPower",d.tx==Integer.MIN_VALUE?JSONObject.NULL:d.tx);o.put("batteryPercent",d.battery==null?JSONObject.NULL:d.battery);o.put("samples",d.samples);o.put("lastSeen",age(d.lastDetected));o.put("fresh",d.fresh(SystemClock.elapsedRealtime()));o.put("rawRssi",d.samples==0?JSONObject.NULL:d.rssi);o.put("smoothedRssi",d.samples==0?JSONObject.NULL:d.smooth);o.put("minimumRssi",d.samples==0?JSONObject.NULL:d.min);o.put("peakRssi",d.samples==0?JSONObject.NULL:d.peak);o.put("meanRssi",d.samples==0?JSONObject.NULL:d.sum/d.samples);o.put("packetGapMs",Double.isNaN(d.intervalMs)?JSONObject.NULL:d.intervalMs);o.put("estimate",distance(d));if(!redact){o.put("manufacturerData",d.manufacturer);o.put("serviceData",d.service);o.put("rawPacket",d.raw);o.put("adDecoded",d.adDecoded);o.put("solicitation",d.solicitation);}o.put("watched",watch.contains(d.address));o.put("ignored",ignored.contains(d.address));bt.put(o);}
             for(LanDiscovery.Entry e:lan.entries()){JSONObject o=new JSONObject();o.put("name",mask(e.name));o.put("ip",mask(e.address));o.put("service",e.type);o.put("advertisedPort",e.port);o.put("resolvedAt",new java.util.Date(e.seen).toString());network.put(o);}
-            if(!redact)for(String m:marks)spots.put(m);root.put("bluetooth",bt);root.put("network",network);root.put("searchSpots",spots);root.put("packets",packetJson());
+            if(!redact)for(String m:marks)spots.put(m);root.put("bluetooth",bt);root.put("network",network);root.put("searchSpots",spots);root.put("packets",packetJson());root.put("traffic_summary",trafficSummaryJson());
         }catch(JSONException ignored){}return root;
     }
     private static String csv(String v){
@@ -505,7 +546,7 @@ public class MainActivity extends Activity {
     private void buildPacketPane(){
         packetPane.addView(text("PACKET ANALYZER",21,GREEN,true));
         packetPane.addView(text("Import a PCAP, PCAPNG or Android HCI snoop file from your authorized lab. This analyzes packet headers offline; live Android network interception is not implemented.",13,MUTED,false));
-        LinearLayout buttons=row();Button open=button("Import capture",true),export=button("Export packets",false);weight(buttons,open);weight(buttons,export);packetPane.addView(buttons);
+        LinearLayout buttons=row();Button open=button("Import capture",true),export=button("Export packets",false);weight(buttons,open);weight(buttons,export);packetPane.addView(buttons);Button insights=button("Traffic summary",false);packetPane.addView(insights);insights.setOnClickListener(v->{if(!fileBusy){switchTab(7);toolsOutput.setText(SuiteTools.stats(packets).display());}});
         open.setOnClickListener(v->{if(importing)return;Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("*/*");startActivityForResult(i,IMPORT_CAPTURE);});
         export.setOnClickListener(v->{if(packets.isEmpty()){Toast.makeText(this,"Import packets first",Toast.LENGTH_SHORT).show();return;}new AlertDialog.Builder(this).setTitle("Packet report").setItems(new String[]{"JSON","CSV"},(d,w)->exportPackets(w==1)).setNegativeButton("Cancel",null).show();});
         packetSummary=text("0 packets",15,GREEN,true);packetPane.addView(packetSummary);EditText search=new EditText(this);search.setSingleLine(true);search.setHint("Filter protocol or displayed identifier");search.setTextSize(14);search.setTextColor(TEXT);search.setHintTextColor(MUTED);packetPane.addView(search);
@@ -533,11 +574,14 @@ public class MainActivity extends Activity {
         String q=packetFilter.toLowerCase(Locale.ROOT);for(int i=Math.max(0,packets.size()-2000);i<packets.size();i++){PacketReader.Packet p=packets.get(i);String line=p.protocol+"  ·  "+p.length+" B  "+p.flags+"\n"+p.src+(p.sport>=0?":"+p.sport:"")+"  →  "+p.dst+(p.dport>=0?":"+p.dport:"");if(line.toLowerCase(Locale.ROOT).contains(q))packetLines.add(line);}
         packetSummary.setText(packets.size()+" packets · "+bytes+" bytes · "+counts);packetAdapter.notifyDataSetChanged();
     }
+    private JSONObject trafficSummaryJson()throws JSONException{
+        SuiteTools.Stats stats=SuiteTools.stats(packets);JSONObject obj=new JSONObject();obj.put("packets",stats.packets);obj.put("bytes",stats.bytes);obj.put("reset",stats.tcpReset);obj.put("timed",stats.timed);obj.put("duration",stats.duration);JSONObject counts=new JSONObject();for(Map.Entry<String,Integer> e:stats.protocols.entrySet())counts.put(e.getKey(),e.getValue());obj.put("protocols",counts);return obj;
+    }
     private JSONArray packetJson()throws JSONException{
         JSONArray arr=new JSONArray();for(PacketReader.Packet p:packets){JSONObject r=new JSONObject();r.put("time",(Double.isNaN(p.time)||Double.isInfinite(p.time))?JSONObject.NULL:p.time);r.put("source",mask(p.src));r.put("destination",mask(p.dst));r.put("protocol",p.protocol);r.put("source_port",p.sport<0?JSONObject.NULL:p.sport);r.put("destination_port",p.dport<0?JSONObject.NULL:p.dport);r.put("bytes",p.length);r.put("flags",p.flags);arr.put(r);}return arr;
     }
     private void exportPackets(boolean asCsv){
-        try{if(asCsv){StringBuilder b=new StringBuilder("time,source,destination,protocol,source_port,destination_port,bytes,flags\r\n");JSONArray a=packetJson();for(int i=0;i<a.length();i++){JSONObject r=a.getJSONObject(i);String[] keys={"time","source","destination","protocol","source_port","destination_port","bytes","flags"};for(int k=0;k<keys.length;k++){if(k>0)b.append(",");b.append(csv(r.optString(keys[k],"")));}b.append("\r\n");}exportData=b.toString();}else{JSONObject r=new JSONObject();r.put("schema","signalhunt-v3");r.put("redacted",redact);r.put("packets",packetJson());exportData=r.toString();}Intent file=new Intent(Intent.ACTION_CREATE_DOCUMENT);file.addCategory(Intent.CATEGORY_OPENABLE);file.setType(asCsv?"text/csv":"application/json");file.putExtra(Intent.EXTRA_TITLE,"signalhunt-packets-"+System.currentTimeMillis()+(asCsv?".csv":".json"));startActivityForResult(file,EXPORT_REQUEST);}catch(JSONException e){Toast.makeText(this,"Could not create report",Toast.LENGTH_SHORT).show();}
+        try{if(asCsv){StringBuilder b=new StringBuilder("time,source,destination,protocol,source_port,destination_port,bytes,flags\r\n");JSONArray a=packetJson();for(int i=0;i<a.length();i++){JSONObject r=a.getJSONObject(i);String[] keys={"time","source","destination","protocol","source_port","destination_port","bytes","flags"};for(int k=0;k<keys.length;k++){if(k>0)b.append(",");b.append(csv(r.optString(keys[k],"")));}b.append("\r\n");}exportData=b.toString();}else{JSONObject r=new JSONObject();r.put("schema","signalhunt-v3");r.put("redacted",redact);r.put("packets",packetJson());r.put("traffic_summary",trafficSummaryJson());exportData=r.toString();}Intent file=new Intent(Intent.ACTION_CREATE_DOCUMENT);file.addCategory(Intent.CATEGORY_OPENABLE);file.setType(asCsv?"text/csv":"application/json");file.putExtra(Intent.EXTRA_TITLE,"signalhunt-packets-"+System.currentTimeMillis()+(asCsv?".csv":".json"));startActivityForResult(file,EXPORT_REQUEST);}catch(JSONException e){Toast.makeText(this,"Could not create report",Toast.LENGTH_SHORT).show();}
     }
     private static String ipv4(long n){return ((n>>>24)&255)+"."+((n>>>16)&255)+"."+((n>>>8)&255)+"."+(n&255);}
     private static String subnetCalc(String input){String[] a=input.trim().split("/");if(a.length!=2)throw new IllegalArgumentException();String[] parts=a[0].split("\\.");if(parts.length!=4)throw new IllegalArgumentException();long ip=0;for(String x:parts){int n=Integer.parseInt(x);if(n<0||n>255)throw new IllegalArgumentException();ip=(ip<<8)|n;}int prefix=Integer.parseInt(a[1]);if(prefix<0||prefix>32)throw new IllegalArgumentException();long mask=prefix==0?0:(0xffffffffL<<(32-prefix))&0xffffffffL;long network=ip&mask;long last=network|(~mask&0xffffffffL);return "Network: "+ipv4(network)+"/"+prefix+"\nFirst: "+ipv4(network)+"\nLast: "+ipv4(last)+"\nNetmask: "+ipv4(mask)+"\nAddresses: "+(last-network+1);}
@@ -593,6 +637,6 @@ public class MainActivity extends Activity {
     }
     private final Runnable beep=new Runnable(){public void run(){Device d=devices.get(target);long now=SystemClock.elapsedRealtime();if(running&&audio&&tones!=null&&d!=null&&d.fresh(now)){long wait=(long)Math.max(150,Math.min(1500,1300-(d.smooth+100)*17));if(now-lastTone>=wait){tones.startTone(ToneGenerator.TONE_PROP_BEEP,70);lastTone=now;}}main.postDelayed(this,100);}};
     @Override protected void onStart(){super.onStart();main.removeCallbacks(beep);main.post(beep);}
-    @Override protected void onStop(){if(running)stop();if(lan!=null&&lan.running())lan.stop();if(reader!=null)reader.cancel();if(explorer!=null)explorer.cancel();closeConnectionDialog();if(labInput!=null){labInput.setText("");labOutput.setText("");}main.removeCallbacks(beep);super.onStop();}
+    @Override protected void onStop(){if(running)stop();if(lan!=null&&lan.running())lan.stop();if(reader!=null)reader.cancel();if(explorer!=null)explorer.cancel();closeConnectionDialog();if(labInput!=null){labInput.setText("");labOutput.setText("");}if(toolsInput!=null)toolsInput.setText("");main.removeCallbacks(beep);super.onStop();}
     @Override protected void onDestroy(){if(running)stop();if(lan!=null&&lan.running())lan.stop();if(reader!=null)reader.cancel();if(explorer!=null)explorer.cancel();closeConnectionDialog();main.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(tones!=null)tones.release();super.onDestroy();}
 }
