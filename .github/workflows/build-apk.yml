@@ -1,4 +1,4 @@
-name: Build SignalHunt V3 APK
+name: Build SignalHunt V4 APK
 
 on:
   workflow_dispatch:
@@ -16,15 +16,45 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Reconstruct Android project
+        shell: bash
         run: |
+          set -euo pipefail
+
           mkdir -p app/src/main/java/com/signalhunt/locator
           mkdir -p app/src/main/res/drawable-nodpi
 
-          cp AndroidManifest.xml app/src/main/AndroidManifest.xml
+          for file in MainActivity.java Assessment.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java PacketReader.java GattExplorer.java AndroidManifest.xml signalhunt_icon.png; do
+            if [ ! -f "$file" ]; then
+              echo "::error::Missing repository file: $file"
+              exit 1
+            fi
+          done
 
-          cp MainActivity.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java PacketReader.java GattExplorer.java app/src/main/java/com/signalhunt/locator/
+          cp MainActivity.java Assessment.java SignalMath.java LanDiscovery.java BleReader.java LabTools.java PacketReader.java GattExplorer.java app/src/main/java/com/signalhunt/locator/
 
-          cp signalhunt_icon.png app/src/main/res/drawable-nodpi/signalhunt_icon.png
+          cp AndroidManifest.xml app/src/main/
+          cp signalhunt_icon.png app/src/main/res/drawable-nodpi/
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = 'SignalHunt'
+          include ':app'
+          EOF
 
           cat > build.gradle <<'EOF'
           plugins {
@@ -42,11 +72,11 @@ jobs:
               compileSdk 35
 
               defaultConfig {
-                  applicationId 'com.signalhunt.locator.v3'
+                  applicationId 'com.signalhunt.locator.v4'
                   minSdk 23
                   targetSdk 34
-                  versionCode 3
-                  versionName '3.0'
+                  versionCode 4
+                  versionName '4.0'
               }
 
               compileOptions {
@@ -55,6 +85,8 @@ jobs:
               }
           }
           EOF
+
+          ls -la app/src/main/java/com/signalhunt/locator/
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -65,7 +97,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android packages
+      - name: Install Android SDK
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Setup Gradle
@@ -79,6 +111,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SignalHunt-V3-APK
+          name: SignalHunt-V4-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
